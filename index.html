@@ -82,7 +82,7 @@
     let isStarted = false;
     let needsSnap = true;
 
-    // 1. 自動等比例縮放 .glb（重置後精準計算實際尺寸，避免骨架模型爆大）
+    // 1. 自動等比例縮放 .glb
     AFRAME.registerComponent('auto-fit', {
       schema: {
         size: { type: 'number', default: 0.34 }
@@ -176,20 +176,19 @@
       }
     });
 
-    // 4. 飛機從「左後方遠處」斜向飛往「右前方攝錄機方向」
+    // 4. 飛機從「左後方遠處」大幅斜向飛往「右前方攝影機方向」
     AFRAME.registerComponent('plane-fly-diagonal', {
       schema: {
-        startX: { type: 'number', default: -0.95 },
-        endX: { type: 'number', default: 0.95 },
-        startY: { type: 'number', default: 0.34 },
-        endY: { type: 'number', default: 0.46 },
-        startZ: { type: 'number', default: -0.45 }, // 較遠處
-        endZ: { type: 'number', default: 0.28 },    // 斜向飛向攝錄機
-        duration: { type: 'number', default: 6.0 }  // 飛一趟的秒數
+        startX: { type: 'number', default: -1.10 },
+        endX: { type: 'number', default: 1.00 },
+        startY: { type: 'number', default: 0.28 },
+        endY: { type: 'number', default: 0.56 },
+        startZ: { type: 'number', default: -0.95 }, // 起點較遠，營造從遠方飛來的透視感
+        endZ: { type: 'number', default: 0.18 },    // 斜向飛向攝影機
+        duration: { type: 'number', default: 5.5 }
       },
       init: function () {
         this.t = 0;
-        // 計算斜向飛行角度，讓機頭對準實際飛行方向
         const dx = this.data.endX - this.data.startX;
         const dz = this.data.endZ - this.data.startZ;
         this.yaw = Math.atan2(dx, dz);
@@ -204,33 +203,40 @@
         const z = THREE.MathUtils.lerp(this.data.startZ, this.data.endZ, this.t);
 
         this.el.object3D.position.set(x, y, z);
-        this.el.object3D.rotation.set(-0.08, this.yaw, 0.1);
+        // 微微仰角爬升＋小幅側傾，機頭精準對準斜飛方向
+        this.el.object3D.rotation.set(-0.14, this.yaw, 0.10);
       }
     });
 
-    // 5. 男人從「鏡頭方向」往「對面機場大樓」走去（縮回安全距離不撞鏡頭）
-    AFRAME.registerComponent('man-walk-away', {
+    // 5. 男人改在下方圖片廣場上「左右橫走」（左 ↔ 右）並自動轉身
+    AFRAME.registerComponent('man-walk-horizontal', {
       schema: {
-        startZ: { type: 'number', default: 0.24 },
-        endZ: { type: 'number', default: -0.16 },
-        y: { type: 'number', default: -0.42 },
-        walkSpeed: { type: 'number', default: 0.12 },
-        yawOffset: { type: 'number', default: 180 } // 若變成倒著走，改成 0
+        range: { type: 'number', default: 0.26 },     // 左右走路範圍（剛好在圖片寬度內）
+        y: { type: 'number', default: -0.44 },        // 站在廣場地面
+        z: { type: 'number', default: 0.08 },         // 保持在圖片前方一點，不穿模
+        walkSpeed: { type: 'number', default: 0.14 },
+        yawOffset: { type: 'number', default: 0 }     // 若人物面對方向相反，改 180
       },
       init: function () {
-        this.z = this.data.startZ;
+        this.x = -this.data.range;
+        this.dir = 1; // 1 = 向右走，-1 = 向左走
       },
       tick: function (time, delta) {
         if (!delta) return;
         const dt = delta / 1000;
 
-        this.z -= this.data.walkSpeed * dt;
-        if (this.z < this.data.endZ) {
-          this.z = this.data.startZ;
+        this.x += this.dir * this.data.walkSpeed * dt;
+        if (this.x > this.data.range) {
+          this.x = this.data.range;
+          this.dir = -1;
+        } else if (this.x < -this.data.range) {
+          this.x = -this.data.range;
+          this.dir = 1;
         }
 
-        this.el.object3D.position.set(0, this.data.y, this.z);
-        this.el.object3D.rotation.set(0, THREE.MathUtils.degToRad(this.data.yawOffset), 0);
+        this.el.object3D.position.set(this.x, this.data.y, this.data.z);
+        const baseYaw = this.dir === 1 ? Math.PI / 2 : -Math.PI / 2;
+        this.el.object3D.rotation.set(0, baseYaw + THREE.MathUtils.degToRad(this.data.yawOffset), 0);
       }
     });
 
@@ -343,7 +349,7 @@
   <div id="start-overlay">
     <div style="font-size: 22px; font-weight: 600;">AR_香港文化體驗</div>
     <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">點擊後請允許相機權限並對準目標圖片</div>
-    <button id="start-btn">開始體驗 v6</button>
+    <button id="start-btn">開始體驗 v7</button>
   </div>
 
   <div id="scan-hint">請將鏡頭對準目標圖片</div>
@@ -374,18 +380,18 @@
       <!-- 背景層：hologram.mp4 -->
       <a-entity direct-video-texture="video: #holoVid" position="0 0 -0.15" scale="1 1 1"></a-entity>
 
-      <!-- 3D 客機：從左後方遠處(-0.95, 0.34, -0.45) 斜向飛往右前方攝錄機(0.95, 0.46, 0.28) -->
+      <!-- 3D 客機：從遠處左後方(-1.10, 0.28, -0.95) 斜向飛往右前方攝影機(1.00, 0.56, 0.18) -->
       <a-entity
         id="flyingPlane"
-        plane-fly-diagonal="startX: -0.95; endX: 0.95; startY: 0.34; endY: 0.46; startZ: -0.45; endZ: 0.28; duration: 6.0;"
+        plane-fly-diagonal="startX: -1.10; endX: 1.00; startY: 0.28; endY: 0.56; startZ: -0.95; endZ: 0.18; duration: 5.5;"
       >
         <a-gltf-model src="./plane.glb" auto-fit="size: 0.34"></a-gltf-model>
       </a-entity>
 
-      <!-- 3D 走路男人：縮小並退到安全距離，從前方(+0.24)往對面(-0.16)走 -->
+      <!-- 3D 走路男人：在下方圖片廣場左右橫走 -->
       <a-entity
         id="walkingMan"
-        man-walk-away="startZ: 0.24; endZ: -0.16; y: -0.42; walkSpeed: 0.12; yawOffset: 180;"
+        man-walk-horizontal="range: 0.26; y: -0.44; z: 0.08; walkSpeed: 0.14; yawOffset: 0;"
       >
         <a-gltf-model
           src="./man.glb"
