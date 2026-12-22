@@ -3,260 +3,211 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>WebAR 穩定全息投影</title>
-
+  <title>WebAR 懸浮全息投影</title>
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
 
-  <!-- 若改用「綠幕去背」，請取消下面這行註解 -->
-  <!-- <script src="https://unpkg.com/aframe-chromakey-material/dist/aframe-chromakey-material.min.js"></script> -->
-
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-
-    #start-overlay {
-      position: fixed;
-      inset: 0;
-      background: rgba(0, 0, 0, 0.78);
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      z-index: 9999;
-      color: #fff;
-      text-align: center;
-      padding: 24px;
-    }
-    #start-btn {
-      margin-top: 16px;
-      padding: 14px 32px;
-      font-size: 16px;
-      font-weight: 600;
-      color: #000;
-      background: #4ef2ff;
-      border: none;
-      border-radius: 999px;
-      cursor: pointer;
-    }
-
-    #scan-hint {
-      position: fixed;
-      bottom: 32px;
-      left: 50%;
-      transform: translateX(-50%);
-      background: rgba(0, 0, 0, 0.72);
-      color: #fff;
-      padding: 10px 20px;
-      border-radius: 999px;
-      font-size: 14px;
-      z-index: 100;
-      pointer-events: none;
-      white-space: nowrap;
-      display: none;
-    }
-  </style>
-
   <script>
-    let isTargetVisible = false;
-    let isStarted = false;
-    let needsSnap = true;
-
-    // 1. 世界座標解耦＋防抖平滑＋永遠直立面向鏡頭（Billboard）
-    AFRAME.registerComponent('floating-hologram-follower', {
-      schema: {
-        anchor: { type: 'selector' },
-        posSmooth: { type: 'number', default: 0.08 },   // 越小越穩（建議 0.04 ~ 0.15）
-        scaleSmooth: { type: 'number', default: 0.08 },
-        deadZone: { type: 'number', default: 0.015 }    // 微震死區
-      },
+    // 1. 平滑 Billboard：讓直立懸浮的動畫永遠面向手機鏡頭
+    AFRAME.registerComponent('holo-billboard', {
       init: function () {
-        this.targetPos = new THREE.Vector3();
-        this.targetScale = new THREE.Vector3();
-        this.camPos = new THREE.Vector3();
+        this._camPos = new THREE.Vector3();
+        this._prevQuat = new THREE.Quaternion();
+        this._targetQuat = new THREE.Quaternion();
       },
       tick: function () {
-        if (!isTargetVisible || !this.data.anchor) return;
-        const camera = this.el.sceneEl.camera;
-        if (!camera) return;
+        const scene = this.el.sceneEl;
+        if (!scene || !scene.camera) return;
 
-        this.data.anchor.object3D.getWorldPosition(this.targetPos);
-        this.data.anchor.object3D.getWorldScale(this.targetScale);
-        camera.getWorldPosition(this.camPos);
+        const obj = this.el.object3D;
+        scene.camera.getWorldPosition(this._camPos);
 
-        if (needsSnap) {
-          this.el.object3D.position.copy(this.targetPos);
-          this.el.object3D.scale.copy(this.targetScale);
-          needsSnap = false;
-        } else {
-          const dist = this.el.object3D.position.distanceTo(this.targetPos);
-          const posFactor = dist < this.data.deadZone ? this.data.posSmooth * 0.25 : this.data.posSmooth;
+        // 先記住目前角度 -> 算出面向鏡頭的角度 -> 平滑轉過去
+        this._prevQuat.copy(obj.quaternion);
+        obj.lookAt(this._camPos);
+        this._targetQuat.copy(obj.quaternion);
+        obj.quaternion.copy(this._prevQuat).slerp(this._targetQuat, 0.15);
+      }
+    });
 
-          this.el.object3D.position.lerp(this.targetPos, posFactor);
-          this.el.object3D.scale.lerp(this.targetScale, this.data.scaleSmooth);
+    // 2. 保留原本色彩的微透浮空全息材質（加上柔和掃描光帶與邊緣淡化）
+    AFRAME.registerComponent('clean-holo-video', {
+      schema: {
+        src: { type: 'string', default: '#holo-video' },
+        opacity: { type: 'number', default: 0.94 },
+        sheenStrength: { type: 'number', default: 0.10 }
+      },
+      init: function () {
+        const video = document.querySelector(this.data.src);
+        if (!video) return;
+
+        const videoTex = new THREE.VideoTexture(video);
+        videoTex.minFilter = THREE.LinearFilter;
+        videoTex.magFilter = THREE.LinearFilter;
+        if (THREE.SRGBColorSpace) {
+          videoTex.colorSpace = THREE.SRGBColorSpace;
         }
 
-        // 在世界空間永遠直立正對手機鏡頭
-        this.el.object3D.lookAt(this.camPos);
-      }
-    });
-
-    // 2. 全息投影材質（純黑背景變透明＋加法發光混合）
-    AFRAME.registerComponent('hologram-video', {
-      schema: {
-        opacity: { type: 'number', default: 0.92 }
-      },
-      init: function () {
-        const applyHoloMaterial = () => {
-          const mesh = this.el.getObject3D('mesh');
-          if (!mesh || !mesh.material) return;
-          mesh.material.transparent = true;
-          mesh.material.opacity = this.data.opacity;
-          mesh.material.blending = THREE.AdditiveBlending;
-          mesh.material.depthWrite = false;
-          mesh.material.side = THREE.DoubleSide;
-          mesh.material.needsUpdate = true;
+        this.uniforms = {
+          uMap: { value: videoTex },
+          uTime: { value: 0 },
+          uOpacity: { value: this.data.opacity },
+          uSheen: { value: this.data.sheenStrength }
         };
-        this.el.addEventListener('materialtextureloaded', applyHoloMaterial);
-        this.el.addEventListener('loaded', applyHoloMaterial);
+
+        const material = new THREE.ShaderMaterial({
+          uniforms: this.uniforms,
+          transparent: true,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          blending: THREE.NormalBlending,
+          vertexShader: `
+            varying vec2 vUv;
+            void main() {
+              vUv = uv;
+              gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+          `,
+          fragmentShader: `
+            uniform sampler2D uMap;
+            uniform float uTime;
+            uniform float uOpacity;
+            uniform float uSheen;
+            varying vec2 vUv;
+
+            void main() {
+              vec4 tex = texture2D(uMap, vUv);
+
+              // 慢速由下往上掃過的柔和微光帶
+              float sweep = smoothstep(0.94, 1.0, sin(vUv.y * 3.14159 - uTime * 1.4));
+              vec3 color = tex.rgb + vec3(0.75, 0.95, 1.0) * sweep * uSheen;
+
+              // 四邊柔化淡出，讓浮空畫面更自然
+              float edgeX = smoothstep(0.0, 0.03, vUv.x) * smoothstep(1.0, 0.97, vUv.x);
+              float edgeY = smoothstep(0.0, 0.03, vUv.y) * smoothstep(1.0, 0.97, vUv.y);
+              float alpha = edgeX * edgeY * uOpacity;
+
+              gl_FragColor = vec4(color, alpha);
+            }
+          `
+        });
+
+        const applyMaterial = () => {
+          const mesh = this.el.getObject3D('mesh');
+          if (mesh) mesh.material = material;
+        };
+        applyMaterial();
+        this.el.addEventListener('object3dset', applyMaterial);
+      },
+      tick: function (time) {
+        if (this.uniforms) {
+          this.uniforms.uTime.value = time * 0.001;
+        }
       }
     });
 
-    // 3. 控制顯示／隱藏與影片播放
-    AFRAME.registerComponent('target-video-ctrl', {
-      schema: {
-        video: { type: 'selector' },
-        holo: { type: 'selector' }
-      },
+    // 3. 偵測到圖片自動播放影片、移開暫停
+    AFRAME.registerComponent('target-video-control', {
       init: function () {
-        const hint = document.getElementById('scan-hint');
+        const video = document.querySelector('#holo-video');
+        const hint = document.querySelector('#hint');
         this.el.addEventListener('targetFound', () => {
-          isTargetVisible = true;
-          needsSnap = true;
-          if (hint) hint.style.display = 'none';
-          if (this.data.holo) this.data.holo.setAttribute('visible', true);
-          if (isStarted && this.data.video) {
-            this.data.video.play().catch(() => {});
-          }
+          video.play().catch(() => {});
+          if (hint) hint.textContent = '✅ 已偵測到圖片！';
         });
         this.el.addEventListener('targetLost', () => {
-          isTargetVisible = false;
-          if (hint && isStarted) {
-            hint.textContent = '請將鏡頭對準目標圖片';
-            hint.style.display = 'block';
-          }
-          if (this.data.holo) this.data.holo.setAttribute('visible', false);
-          if (this.data.video) {
-            this.data.video.pause();
-          }
+          video.pause();
+          if (hint) hint.textContent = '📷 請將鏡頭對準 2D 圖片';
         });
       }
     });
-
-    // 4. 點擊按鈕啟動 AR、解鎖 iOS 影片播放，並監聽載入狀態
-    window.addEventListener('DOMContentLoaded', () => {
-      const startOverlay = document.getElementById('start-overlay');
-      const startBtn = document.getElementById('start-btn');
-      const scanHint = document.getElementById('scan-hint');
-      const video = document.getElementById('holoVid');
-      const sceneEl = document.querySelector('a-scene');
-
-      sceneEl.addEventListener('arReady', () => {
-        if (isStarted && !isTargetVisible) {
-          scanHint.textContent = '請將鏡頭對準目標圖片';
-          scanHint.style.display = 'block';
-        }
-      });
-
-      sceneEl.addEventListener('arError', () => {
-        scanHint.textContent = 'AR 啟動失敗：請確認 HTTPS、相機權限與 targets.mind';
-        scanHint.style.display = 'block';
-      });
-
-      startBtn.addEventListener('click', () => {
-        isStarted = true;
-        startOverlay.style.display = 'none';
-        scanHint.textContent = '相機啟動中...';
-        scanHint.style.display = 'block';
-
-        // 若影片有音效，把 muted 改為 false
-        video.muted = true;
-        video.play().then(() => {
-          if (!isTargetVisible) video.pause();
-        }).catch(() => {});
-      });
-    });
   </script>
+
+  <style>
+    body { margin: 0; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
+    #hint {
+      position: fixed;
+      top: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0, 0, 0, 0.65);
+      color: #fff;
+      padding: 8px 18px;
+      border-radius: 999px;
+      font-size: 14px;
+      z-index: 20;
+      pointer-events: none;
+      white-space: nowrap;
+    }
+    #sound-btn {
+      position: fixed;
+      bottom: 24px;
+      right: 20px;
+      z-index: 20;
+      border: 1px solid rgba(255, 255, 255, 0.55);
+      background: rgba(0, 0, 0, 0.65);
+      color: #fff;
+      padding: 10px 18px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
 </head>
 <body>
-  <!-- 影片直接放在 <body> 隱藏，不要放進 <a-assets>，避免卡在 Loading -->
-  <video
-    id="holoVid"
-    src="./animation.mp4"
-    preload="metadata"
-    loop
-    muted
-    playsinline
-    webkit-playsinline
-    crossorigin="anonymous"
-    style="display: none;"
-  ></video>
-
-  <div id="start-overlay">
-    <div style="font-size: 20px; font-weight: 600;">WebAR 全息投影體驗</div>
-    <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">點擊後請允許相機權限並對準目標圖片</div>
-    <button id="start-btn">開始體驗</button>
-  </div>
-
-  <div id="scan-hint">請將鏡頭對準目標圖片</div>
+  <div id="hint">⏳ AR 載入中…</div>
+  <button id="sound-btn" type="button">🔇 開啟聲音</button>
 
   <a-scene
-    mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 15;"
-    color-space="sRGB"
-    renderer="colorManagement: true; physicallyCorrectLights: true;"
+    id="ar-scene"
+    mindar-image="imageTargetSrc: ./targets.mind; uiScanning: yes; filterMinCF: 0.001; filterBeta: 1; missTolerance: 10;"
     vr-mode-ui="enabled: false"
-    device-orientation-permission-ui="enabled: false"
-  >
+    device-orientation-permission-ui="enabled: false">
+
+    <a-assets>
+      <video id="holo-video" src="./hologram.mp4"
+             preload="auto" loop muted playsinline webkit-playsinline
+             crossorigin="anonymous"></video>
+    </a-assets>
+
     <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
 
-    <!-- 追蹤層：裡面只放隱形錨點，沿圖片法線（+Z 軸）抬高 0.5 -->
-    <a-entity
-      mindar-image-target="targetIndex: 0"
-      target-video-ctrl="video: #holoVid; holo: #holoRig"
-    >
-      <a-entity id="holoAnchor" position="0 0 0.5"></a-entity>
-    </a-entity>
-
-    <!-- 全息投影層：獨立於追蹤層外，不吃旋轉抖動、永遠直立面向鏡頭 -->
-    <a-entity
-      id="holoRig"
-      visible="false"
-      floating-hologram-follower="anchor: #holoAnchor; posSmooth: 0.08; scaleSmooth: 0.08; deadZone: 0.015;"
-    >
-      <!-- width / height 請改成你的影片實際長寬比 -->
-      <a-plane
-        width="1"
-        height="1"
-        position="0 0 0"
-        material="shader: flat; src: #holoVid; transparent: true;"
-        hologram-video="opacity: 0.92"
-      ></a-plane>
-
-      <!-- 若改用「綠幕去背」，請把上面的 <a-plane> 換成下面這行（並取消 head 的 chromakey 註解）：
-      <a-plane
-        width="1"
-        height="1"
-        position="0 0 0"
-        material="shader: chromakey; src: #holoVid; color: 0.1 0.9 0.2;"
-      ></a-plane>
-      -->
+    <a-entity mindar-image-target="targetIndex: 0" target-video-control>
+      <!-- 抬高 Z 軸 + 直立旋轉 90 度 + 永遠面向鏡頭（Billboard）+ 上下輕微浮動 -->
+      <a-entity position="0 0 0.55"
+                rotation="90 0 0"
+                holo-billboard
+                animation="property: position; from: 0 0 0.50; to: 0 0 0.62; dir: alternate; loop: true; dur: 2200; easing: easeInOutSine">
+        <a-plane width="1" height="1.55"
+                 clean-holo-video="src: #holo-video; opacity: 0.94; sheenStrength: 0.10">
+        </a-plane>
+      </a-entity>
     </a-entity>
   </a-scene>
+
+  <script>
+    const sceneEl = document.getElementById('ar-scene');
+    const hintEl = document.getElementById('hint');
+    const soundBtn = document.getElementById('sound-btn');
+    const holoVideo = document.getElementById('holo-video');
+
+    sceneEl.addEventListener('arReady', () => {
+      hintEl.textContent = '📷 請將鏡頭對準 2D 圖片';
+    });
+    sceneEl.addEventListener('arError', () => {
+      hintEl.textContent = '❌ AR 載入失敗（請檢查相機權限或 targets.mind）';
+    });
+    holoVideo.addEventListener('error', () => {
+      hintEl.textContent = '❌ 找不到 hologram.mp4（請檢查檔名）';
+    });
+
+    // 點擊按鈕可同時解除靜音並強制觸發播放（相容 iPhone/Android 瀏覽器）
+    soundBtn.addEventListener('click', () => {
+      holoVideo.muted = !holoVideo.muted;
+      holoVideo.play().catch(() => {});
+      soundBtn.textContent = holoVideo.muted ? '🔇 開啟聲音' : '🔊 靜音';
+    });
+  </script>
 </body>
 </html>
