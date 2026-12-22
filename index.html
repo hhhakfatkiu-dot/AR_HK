@@ -1,35 +1,115 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
   <title>WebAR 全息投影</title>
+
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
 
+  <!-- 若改用「綠幕去背」方案，請取消下面這行註解 -->
+  <!-- <script src="https://unpkg.com/aframe-chromakey-material/dist/aframe-chromakey-material.min.js"></script> -->
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    /* 初始點擊解鎖層（解決 iOS Safari 自動播放限制） */
+    #start-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.78);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+      color: #fff;
+      text-align: center;
+      padding: 24px;
+    }
+    #start-btn {
+      margin-top: 16px;
+      padding: 14px 32px;
+      font-size: 16px;
+      font-weight: 600;
+      color: #000;
+      background: #4ef2ff;
+      border: none;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    /* 掃描提示標籤 */
+    #scan-hint {
+      position: fixed;
+      bottom: 32px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0, 0, 0, 0.65);
+      color: #fff;
+      padding: 10px 20px;
+      border-radius: 999px;
+      font-size: 14px;
+      z-index: 100;
+      pointer-events: none;
+      display: none;
+    }
+  </style>
+
   <script>
-    // 1. 讓物件永遠面向鏡頭（Billboard 效果）
-    AFRAME.registerComponent('billboard', {
+    // 1. 平滑直立式 Billboard：只繞垂直軸（父層 Y 軸）旋轉面向鏡頭，不歪斜、不翻轉
+    AFRAME.registerComponent('upright-billboard', {
+      schema: {
+        smooth: { type: 'number', default: 0.12 } // 越小越穩（建議 0.06 ~ 0.25）
+      },
       init: function () {
-        this.camPos = new THREE.Vector3();
+        this.camWorldPos = new THREE.Vector3();
+        this.camLocalPos = new THREE.Vector3();
+        this.currentAngle = 0;
       },
       tick: function () {
         const camera = this.el.sceneEl.camera;
-        if (!camera) return;
-        camera.getWorldPosition(this.camPos);
-        this.el.object3D.lookAt(this.camPos);
+        const parent = this.el.object3D.parent;
+        if (!camera || !parent) return;
+
+        camera.getWorldPosition(this.camWorldPos);
+        this.camLocalPos.copy(this.camWorldPos);
+        parent.worldToLocal(this.camLocalPos);
+
+        const dx = this.camLocalPos.x - this.el.object3D.position.x;
+        const dz = this.camLocalPos.z - this.el.object3D.position.z;
+        const targetAngle = Math.atan2(dx, dz);
+
+        // 走最短角度差，避免從背面繞過時突然轉一整圈
+        let diff = targetAngle - this.currentAngle;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+
+        this.currentAngle += diff * this.data.smooth;
+        this.el.object3D.rotation.set(0, this.currentAngle, 0);
       }
     });
 
     // 2. 全息投影材質（純黑背景變透明＋加法發光混合）
     AFRAME.registerComponent('hologram-video', {
-      schema: { opacity: { type: 'number', default: 0.9 } },
+      schema: {
+        opacity: { type: 'number', default: 0.92 }
+      },
       init: function () {
         this.el.addEventListener('materialtextureloaded', () => {
           const mesh = this.el.getObject3D('mesh');
           if (!mesh || !mesh.material) return;
           mesh.material.transparent = true;
           mesh.material.opacity = this.data.opacity;
-          mesh.material.blending = THREE.AdditiveBlending; // 黑底變透明＋發光
+          mesh.material.blending = THREE.AdditiveBlending;
           mesh.material.depthWrite = false;
           mesh.material.side = THREE.DoubleSide;
           mesh.material.needsUpdate = true;
@@ -37,34 +117,72 @@
       }
     });
 
-    // 3. 偵測到圖片自動播放影片，離開時暫停
+    // 3. 偵測圖片控制影片播放與提示文字
+    let isTargetVisible = false;
+    let isStarted = false;
+
     AFRAME.registerComponent('target-video-ctrl', {
       schema: { video: { type: 'selector' } },
       init: function () {
+        const hint = document.getElementById('scan-hint');
         this.el.addEventListener('targetFound', () => {
-          if (this.data.video) this.data.video.play();
+          isTargetVisible = true;
+          if (hint) hint.style.display = 'none';
+          if (isStarted && this.data.video) {
+            this.data.video.play().catch(() => {});
+          }
         });
         this.el.addEventListener('targetLost', () => {
-          if (this.data.video) this.data.video.pause();
+          isTargetVisible = false;
+          if (hint && isStarted) hint.style.display = 'block';
+          if (this.data.video) {
+            this.data.video.pause();
+          }
         });
       }
     });
-  </script>
 
-  <style>
-    body { margin: 0; overflow: hidden; }
-  </style>
+    // 4. 點擊按鈕啟動 AR 並預先解鎖影片
+    window.addEventListener('DOMContentLoaded', () => {
+      const startOverlay = document.getElementById('start-overlay');
+      const startBtn = document.getElementById('start-btn');
+      const scanHint = document.getElementById('scan-hint');
+      const video = document.getElementById('holoVid');
+
+      startBtn.addEventListener('click', () => {
+        isStarted = true;
+        startOverlay.style.display = 'none';
+        scanHint.style.display = isTargetVisible ? 'none' : 'block';
+
+        // 若影片有聲音，把 muted 改為 false 即可（需在按鈕點擊內觸發）
+        video.muted = true;
+        video.play().then(() => {
+          if (!isTargetVisible) video.pause();
+        }).catch(() => {});
+      });
+    });
+  </script>
 </head>
 <body>
+  <!-- 初始啟動遮罩 -->
+  <div id="start-overlay">
+    <div style="font-size: 20px; font-weight: 600;">WebAR 全息投影體驗</div>
+    <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">點擊後請允許相機權限並對準目標圖片</div>
+    <button id="start-btn">開始體驗</button>
+  </div>
+
+  <!-- 掃描提示 -->
+  <div id="scan-hint">請將鏡頭對準目標圖片</div>
+
+  <!-- 防抖設定：filterMinCF 越低越穩、filterBeta 越低越不晃、missTolerance 避免短暫閃退 -->
   <a-scene
-    mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.001; filterBeta: 1;"
+    mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.0001; filterBeta: 0.01; missTolerance: 10;"
     color-space="sRGB"
     renderer="colorManagement: true; physicallyCorrectLights: true;"
     vr-mode-ui="enabled: false"
     device-orientation-permission-ui="enabled: false"
   >
     <a-assets>
-      <!-- iOS Safari 必須加上 playsinline 與 muted 才能自動內嵌播放 -->
       <video
         id="holoVid"
         src="./animation.mp4"
@@ -79,19 +197,33 @@
 
     <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
 
-    <!-- targetIndex: 0 對應 .mind 裡的第一張圖 -->
     <a-entity mindar-image-target="targetIndex: 0" target-video-ctrl="video: #holoVid">
-      <!-- position="0 0 0.35" 代表浮在圖片前方/上方 0.35 單位 -->
-      <!-- width 與 height 請依你的影片長寬比調整（例如 16:9 可設 1 與 0.5625） -->
-      <a-plane
-        id="holoPlane"
-        position="0 0 0.35"
-        width="1"
-        height="1"
-        material="shader: flat; src: #holoVid; transparent: true;"
-        hologram-video="opacity: 0.9"
-        billboard
-      ></a-plane>
+      <!-- 第一層：沿圖片法線（+Z 軸）抬高 0.4，並繞 X 軸旋轉 90 度立起來 -->
+      <a-entity position="0 0 0.4" rotation="90 0 0">
+        <!--
+          第二層：影片本體
+          - width / height 請改成你的影片比例（例如 16:9 用 width="1" height="0.5625"；直式 9:16 用 width="0.5625" height="1"）
+          - position y 設為 height 的一半，下緣就會剛好停在抬高高度
+        -->
+        <a-plane
+          width="1"
+          height="1"
+          position="0 0.5 0"
+          material="shader: flat; src: #holoVid; transparent: true;"
+          hologram-video="opacity: 0.92"
+          upright-billboard="smooth: 0.12"
+        ></a-plane>
+
+        <!-- 若改用「綠幕去背」，請把上方 <a-plane> 換成下面這行（並取消 head 的 chromakey 註解）：
+        <a-plane
+          width="1"
+          height="1"
+          position="0 0.5 0"
+          material="shader: chromakey; src: #holoVid; color: 0.1 0.9 0.2;"
+          upright-billboard="smooth: 0.12"
+        ></a-plane>
+        -->
+      </a-entity>
     </a-entity>
   </a-scene>
 </body>
