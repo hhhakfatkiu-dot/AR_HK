@@ -92,4 +92,154 @@
         if (!camera) return;
 
         this.data.anchor.object3D.getWorldPosition(this.targetPos);
-        this.data.anchor.object3D.getWorld
+        this.data.anchor.object3D.getWorldScale(this.targetScale);
+        camera.getWorldPosition(this.camPos);
+
+        if (needsSnap) {
+          this.el.object3D.position.copy(this.targetPos);
+          this.el.object3D.scale.copy(this.targetScale);
+          needsSnap = false;
+        } else {
+          const dist = this.el.object3D.position.distanceTo(this.targetPos);
+          const posFactor = dist < this.data.deadZone ? this.data.posSmooth * 0.25 : this.data.posSmooth;
+
+          this.el.object3D.position.lerp(this.targetPos, posFactor);
+          this.el.object3D.scale.lerp(this.targetScale, this.data.scaleSmooth);
+        }
+
+        // 在世界空間永遠直立正對手機鏡頭
+        this.el.object3D.lookAt(this.camPos);
+      }
+    });
+
+    // 2. 控制顯示／隱藏與影片播放
+    AFRAME.registerComponent('target-video-ctrl', {
+      schema: {
+        video: { type: 'selector' },
+        holo: { type: 'selector' }
+      },
+      init: function () {
+        const hint = document.getElementById('scan-hint');
+        this.el.addEventListener('targetFound', () => {
+          isTargetVisible = true;
+          needsSnap = true;
+          if (hint) hint.style.display = 'none';
+          if (this.data.holo) this.data.holo.setAttribute('visible', true);
+          if (isStarted && this.data.video) {
+            this.data.video.play().catch(() => {});
+          }
+        });
+        this.el.addEventListener('targetLost', () => {
+          isTargetVisible = false;
+          if (hint && isStarted) {
+            hint.textContent = '請將鏡頭對準目標圖片';
+            hint.style.display = 'block';
+          }
+          if (this.data.holo) this.data.holo.setAttribute('visible', false);
+          if (this.data.video) {
+            this.data.video.pause();
+          }
+        });
+      }
+    });
+
+    // 3. 點擊按鈕啟動 AR、解鎖影片播放，並監聽載入狀態
+    window.addEventListener('DOMContentLoaded', () => {
+      const startOverlay = document.getElementById('start-overlay');
+      const startBtn = document.getElementById('start-btn');
+      const scanHint = document.getElementById('scan-hint');
+      const video = document.getElementById('holoVid');
+      const sceneEl = document.querySelector('a-scene');
+
+      sceneEl.addEventListener('arReady', () => {
+        if (isStarted && !isTargetVisible) {
+          scanHint.textContent = '請將鏡頭對準目標圖片';
+          scanHint.style.display = 'block';
+        }
+      });
+
+      sceneEl.addEventListener('arError', () => {
+        scanHint.textContent = 'AR 啟動失敗：請確認 HTTPS、相機權限與 targets.mind';
+        scanHint.style.display = 'block';
+      });
+
+      startBtn.addEventListener('click', () => {
+        isStarted = true;
+        startOverlay.style.display = 'none';
+        scanHint.textContent = '相機啟動中...';
+        scanHint.style.display = 'block';
+
+        // 若影片有音效，把 muted 改為 false
+        video.muted = true;
+        video.play().then(() => {
+          if (!isTargetVisible) video.pause();
+        }).catch(() => {});
+      });
+    });
+  </script>
+</head>
+<body>
+  <!-- 影片直接放在 <body> 隱藏，避免放進 <a-assets> 卡在 Loading -->
+  <video
+    id="holoVid"
+    src="./animation.mp4"
+    preload="metadata"
+    loop
+    muted
+    playsinline
+    webkit-playsinline
+    crossorigin="anonymous"
+    style="display: none;"
+  ></video>
+
+  <div id="start-overlay">
+    <div style="font-size: 20px; font-weight: 600;">WebAR 全息投影體驗</div>
+    <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">點擊後請允許相機權限並對準目標圖片</div>
+    <button id="start-btn">開始體驗</button>
+  </div>
+
+  <div id="scan-hint">請將鏡頭對準目標圖片</div>
+
+  <a-scene
+    mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 15;"
+    color-space="sRGB"
+    renderer="colorManagement: true; physicallyCorrectLights: true;"
+    vr-mode-ui="enabled: false"
+    device-orientation-permission-ui="enabled: false"
+  >
+    <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
+
+    <!-- 追蹤層：裡面只放隱形錨點，沿圖片法線（+Z 軸）抬高 0.5 -->
+    <a-entity
+      mindar-image-target="targetIndex: 0"
+      target-video-ctrl="video: #holoVid; holo: #holoRig"
+    >
+      <a-entity id="holoAnchor" position="0 0 0.5"></a-entity>
+    </a-entity>
+
+    <!-- 全息投影層：獨立於追蹤層外，不吃旋轉抖動、永遠直立面向鏡頭 -->
+    <a-entity
+      id="holoRig"
+      visible="false"
+      floating-hologram-follower="anchor: #holoAnchor; posSmooth: 0.08; scaleSmooth: 0.08; deadZone: 0.015;"
+    >
+      <!-- 原生 blending: additive 徹底消除黑背景，width/height 請依影片比例調整 -->
+      <a-plane
+        width="1"
+        height="1"
+        position="0 0 0"
+        material="shader: flat; src: #holoVid; transparent: true; opacity: 0.95; blending: additive; depthWrite: false; side: double;"
+      ></a-plane>
+
+      <!-- 若改用「綠幕去背」，請把上面的 <a-plane> 換成下面這行（並取消 head 的 chromakey 註解）：
+      <a-plane
+        width="1"
+        height="1"
+        position="0 0 0"
+        material="shader: chromakey; src: #holoVid; color: 0.1 0.9 0.2;"
+      ></a-plane>
+      -->
+    </a-entity>
+  </a-scene>
+</body>
+</html>
