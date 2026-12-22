@@ -22,7 +22,7 @@
       display: none !important;
     }
 
-    /* 關鍵：不可用 display:none，否則 Android Chrome 不會解碼影片幀！ */
+    /* 不可使用 display:none，避免 Android Chrome 停止解碼影片畫面 */
     #holoVid {
       position: fixed;
       width: 1px;
@@ -64,14 +64,14 @@
       bottom: 32px;
       left: 50%;
       transform: translateX(-50%);
-      background: rgba(0, 0, 0, 0.78);
+      background: rgba(0, 0, 0, 0.8);
       color: #fff;
       padding: 10px 20px;
       border-radius: 999px;
       font-size: 14px;
       z-index: 100;
       pointer-events: none;
-      max-width: 88vw;
+      max-width: 90vw;
       text-align: center;
       display: none;
     }
@@ -120,7 +120,7 @@
       }
     });
 
-    // 2. 用 Three.js 直接綁定 VideoTexture（先用 NormalBlending 確認影片畫面正常！）
+    // 2. Three.js 直接綁定 VideoTexture
     AFRAME.registerComponent('direct-video-texture', {
       schema: {
         video: { type: 'selector' }
@@ -139,7 +139,7 @@
           side: THREE.DoubleSide,
           transparent: true,
           opacity: 1.0,
-          // 確認影片內容正常出現後，若影片是純黑背景，再把下面兩行註解打開變成發光全息：
+          // 確認畫面正常出現後，若影片是純黑背景，把下面兩行註解打開即可變發光全息投影：
           // blending: THREE.AdditiveBlending,
           // depthWrite: false,
         });
@@ -193,7 +193,7 @@
       }
     });
 
-    // 4. 點擊按鈕啟動並檢查影片檔錯誤
+    // 4. 點擊啟動＋自動偵測 hologram.mp4 是否 404 或編碼不支援
     window.addEventListener('DOMContentLoaded', () => {
       const startOverlay = document.getElementById('start-overlay');
       const startBtn = document.getElementById('start-btn');
@@ -201,13 +201,23 @@
       const video = document.getElementById('holoVid');
       const sceneEl = document.querySelector('a-scene');
 
+      // 檢查 hologram.mp4 網址是否真的存在
+      fetch('./hologram.mp4', { method: 'HEAD' })
+        .then((res) => {
+          if (!res.ok) {
+            scanHint.textContent = '找不到 hologram.mp4（HTTP ' + res.status + '），請確認檔名與位置';
+            scanHint.style.display = 'block';
+          }
+        })
+        .catch(() => {});
+
       video.addEventListener('error', () => {
-        scanHint.textContent = '讀取 hologram.mp4 失敗：請檢查檔名大小寫或 H.264 編碼';
+        scanHint.textContent = 'hologram.mp4 無法解碼：請重新轉成標準 H.264 (yuv420p) MP4';
         scanHint.style.display = 'block';
       });
 
       sceneEl.addEventListener('arReady', () => {
-        if (isStarted && !isTargetVisible) {
+        if (isStarted && !isTargetVisible && scanHint.textContent === '相機啟動中...') {
           scanHint.textContent = '請將鏡頭對準目標圖片';
           scanHint.style.display = 'block';
         }
@@ -221,8 +231,10 @@
       startBtn.addEventListener('click', () => {
         isStarted = true;
         startOverlay.style.display = 'none';
-        scanHint.textContent = '相機啟動中...';
-        scanHint.style.display = 'block';
+        if (scanHint.style.display !== 'block') {
+          scanHint.textContent = '相機啟動中...';
+          scanHint.style.display = 'block';
+        }
 
         video.muted = true;
         video.load();
@@ -242,7 +254,6 @@
     muted
     playsinline
     webkit-playsinline
-    crossorigin="anonymous"
   ></video>
 
   <div id="start-overlay">
@@ -275,7 +286,6 @@
       visible="false"
       floating-hologram-follower="anchor: #holoAnchor; posSmooth: 0.08; scaleSmooth: 0.08; deadZone: 0.015;"
     >
-      <!-- 直接用 Three.js VideoTexture 渲染影片；想改大小可加上 scale="1 0.5625 1" -->
       <a-entity direct-video-texture="video: #holoVid"></a-entity>
     </a-entity>
   </a-scene>
