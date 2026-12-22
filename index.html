@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>WebAR 全息投影</title>
+  <title>WebAR 穩定全息投影</title>
 
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
 
-  <!-- 若改用「綠幕去背」方案，請取消下面這行註解 -->
+  <!-- 若改用「綠幕去背」，請取消下面這行註解 -->
   <!-- <script src="https://unpkg.com/aframe-chromakey-material/dist/aframe-chromakey-material.min.js"></script> -->
 
   <style>
@@ -21,7 +21,6 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
 
-    /* 初始點擊解鎖層（解決 iOS Safari 自動播放限制） */
     #start-overlay {
       position: fixed;
       inset: 0;
@@ -47,7 +46,6 @@
       cursor: pointer;
     }
 
-    /* 掃描提示標籤 */
     #scan-hint {
       position: fixed;
       bottom: 32px;
@@ -65,36 +63,49 @@
   </style>
 
   <script>
-    // 1. 平滑直立式 Billboard：只繞垂直軸（父層 Y 軸）旋轉面向鏡頭，不歪斜、不翻轉
-    AFRAME.registerComponent('upright-billboard', {
+    let isTargetVisible = false;
+    let isStarted = false;
+    let needsSnap = true;
+
+    // 1. 世界座標解耦＋防抖平滑＋永遠直立面向鏡頭（Billboard）
+    AFRAME.registerComponent('floating-hologram-follower', {
       schema: {
-        smooth: { type: 'number', default: 0.12 } // 越小越穩（建議 0.06 ~ 0.25）
+        anchor: { type: 'selector' },
+        posSmooth: { type: 'number', default: 0.1 },   // 位置平滑係數（越小越穩，建議 0.05 ~ 0.18）
+        scaleSmooth: { type: 'number', default: 0.1 }, // 縮放平滑係數
+        deadZone: { type: 'number', default: 0.01 }    // 防抖死區：移動小於此值時抑制微震
       },
       init: function () {
-        this.camWorldPos = new THREE.Vector3();
-        this.camLocalPos = new THREE.Vector3();
-        this.currentAngle = 0;
+        this.targetPos = new THREE.Vector3();
+        this.targetScale = new THREE.Vector3();
+        this.camPos = new THREE.Vector3();
       },
       tick: function () {
+        if (!isTargetVisible || !this.data.anchor) return;
         const camera = this.el.sceneEl.camera;
-        const parent = this.el.object3D.parent;
-        if (!camera || !parent) return;
+        if (!camera) return;
 
-        camera.getWorldPosition(this.camWorldPos);
-        this.camLocalPos.copy(this.camWorldPos);
-        parent.worldToLocal(this.camLocalPos);
+        // 讀取隱形錨點的世界座標與縮放（忽略追蹤圖本身的旋轉雜訊！）
+        this.data.anchor.object3D.getWorldPosition(this.targetPos);
+        this.data.anchor.object3D.getWorldScale(this.targetScale);
+        camera.getWorldPosition(this.camPos);
 
-        const dx = this.camLocalPos.x - this.el.object3D.position.x;
-        const dz = this.camLocalPos.z - this.el.object3D.position.z;
-        const targetAngle = Math.atan2(dx, dz);
+        if (needsSnap) {
+          // 剛偵測到圖片時直接瞬移到位，避免從原點飛出來
+          this.el.object3D.position.copy(this.targetPos);
+          this.el.object3D.scale.copy(this.targetScale);
+          needsSnap = false;
+        } else {
+          // 加入死區判斷：微小震動時大幅降低更新幅度，讓畫面像鎖在空中一樣穩
+          const dist = this.el.object3D.position.distanceTo(this.targetPos);
+          const posFactor = dist < this.data.deadZone ? this.data.posSmooth * 0.25 : this.data.posSmooth;
 
-        // 走最短角度差，避免從背面繞過時突然轉一整圈
-        let diff = targetAngle - this.currentAngle;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
+          this.el.object3D.position.lerp(this.targetPos, posFactor);
+          this.el.object3D.scale.lerp(this.targetScale, this.data.scaleSmooth);
+        }
 
-        this.currentAngle += diff * this.data.smooth;
-        this.el.object3D.rotation.set(0, this.currentAngle, 0);
+        // 在世界空間永遠直立面向手機鏡頭（不受桌面／牆面角度影響）
+        this.el.object3D.lookAt(this.camPos);
       }
     });
 
@@ -117,17 +128,19 @@
       }
     });
 
-    // 3. 偵測圖片控制影片播放與提示文字
-    let isTargetVisible = false;
-    let isStarted = false;
-
+    // 3. 控制顯示／隱藏與影片播放
     AFRAME.registerComponent('target-video-ctrl', {
-      schema: { video: { type: 'selector' } },
+      schema: {
+        video: { type: 'selector' },
+        holo: { type: 'selector' }
+      },
       init: function () {
         const hint = document.getElementById('scan-hint');
         this.el.addEventListener('targetFound', () => {
           isTargetVisible = true;
+          needsSnap = true;
           if (hint) hint.style.display = 'none';
+          if (this.data.holo) this.data.holo.setAttribute('visible', true);
           if (isStarted && this.data.video) {
             this.data.video.play().catch(() => {});
           }
@@ -135,6 +148,7 @@
         this.el.addEventListener('targetLost', () => {
           isTargetVisible = false;
           if (hint && isStarted) hint.style.display = 'block';
+          if (this.data.holo) this.data.holo.setAttribute('visible', false);
           if (this.data.video) {
             this.data.video.pause();
           }
@@ -142,7 +156,7 @@
       }
     });
 
-    // 4. 點擊按鈕啟動 AR 並預先解鎖影片
+    // 4. 點擊按鈕啟動 AR 並解鎖 iOS 影片播放
     window.addEventListener('DOMContentLoaded', () => {
       const startOverlay = document.getElementById('start-overlay');
       const startBtn = document.getElementById('start-btn');
@@ -154,7 +168,7 @@
         startOverlay.style.display = 'none';
         scanHint.style.display = isTargetVisible ? 'none' : 'block';
 
-        // 若影片有聲音，把 muted 改為 false 即可（需在按鈕點擊內觸發）
+        // 若影片有音效，把 muted 改為 false
         video.muted = true;
         video.play().then(() => {
           if (!isTargetVisible) video.pause();
@@ -164,19 +178,17 @@
   </script>
 </head>
 <body>
-  <!-- 初始啟動遮罩 -->
   <div id="start-overlay">
     <div style="font-size: 20px; font-weight: 600;">WebAR 全息投影體驗</div>
     <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">點擊後請允許相機權限並對準目標圖片</div>
     <button id="start-btn">開始體驗</button>
   </div>
 
-  <!-- 掃描提示 -->
   <div id="scan-hint">請將鏡頭對準目標圖片</div>
 
-  <!-- 防抖設定：filterMinCF 越低越穩、filterBeta 越低越不晃、missTolerance 避免短暫閃退 -->
+  <!-- 進一步壓低濾波抖動：filterMinCF: 0.0001; filterBeta: 0.001; -->
   <a-scene
-    mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.0001; filterBeta: 0.01; missTolerance: 10;"
+    mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 15;"
     color-space="sRGB"
     renderer="colorManagement: true; physicallyCorrectLights: true;"
     vr-mode-ui="enabled: false"
@@ -197,33 +209,37 @@
 
     <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
 
-    <a-entity mindar-image-target="targetIndex: 0" target-video-ctrl="video: #holoVid">
-      <!-- 第一層：沿圖片法線（+Z 軸）抬高 0.4，並繞 X 軸旋轉 90 度立起來 -->
-      <a-entity position="0 0 0.4" rotation="90 0 0">
-        <!--
-          第二層：影片本體
-          - width / height 請改成你的影片比例（例如 16:9 用 width="1" height="0.5625"；直式 9:16 用 width="0.5625" height="1"）
-          - position y 設為 height 的一半，下緣就會剛好停在抬高高度
-        -->
-        <a-plane
-          width="1"
-          height="1"
-          position="0 0.5 0"
-          material="shader: flat; src: #holoVid; transparent: true;"
-          hologram-video="opacity: 0.92"
-          upright-billboard="smooth: 0.12"
-        ></a-plane>
+    <!-- 追蹤層：裡面只放「隱形錨點」，沿圖片法線（+Z 軸）抬高 0.5 -->
+    <a-entity
+      mindar-image-target="targetIndex: 0"
+      target-video-ctrl="video: #holoVid; holo: #holoRig"
+    >
+      <a-entity id="holoAnchor" position="0 0 0.5"></a-entity>
+    </a-entity>
 
-        <!-- 若改用「綠幕去背」，請把上方 <a-plane> 換成下面這行（並取消 head 的 chromakey 註解）：
-        <a-plane
-          width="1"
-          height="1"
-          position="0 0.5 0"
-          material="shader: chromakey; src: #holoVid; color: 0.1 0.9 0.2;"
-          upright-billboard="smooth: 0.12"
-        ></a-plane>
-        -->
-      </a-entity>
+    <!-- 全息投影層：完全獨立在追蹤層外面！不吃圖片旋轉抖動，永遠垂直正對鏡頭 -->
+    <a-entity
+      id="holoRig"
+      visible="false"
+      floating-hologram-follower="anchor: #holoAnchor; posSmooth: 0.08; scaleSmooth: 0.08; deadZone: 0.015;"
+    >
+      <!-- width / height 請改成你的影片實際長寬比（例：16:9 用 1 / 0.5625；9:16 用 0.5625 / 1） -->
+      <a-plane
+        width="1"
+        height="1"
+        position="0 0 0"
+        material="shader: flat; src: #holoVid; transparent: true;"
+        hologram-video="opacity: 0.92"
+      ></a-plane>
+
+      <!-- 若改用「綠幕去背」，請把上面的 <a-plane> 換成下面這行（並取消 head 的 chromakey 註解）：
+      <a-plane
+        width="1"
+        height="1"
+        position="0 0 0"
+        material="shader: chromakey; src: #holoVid; color: 0.1 0.9 0.2;"
+      ></a-plane>
+      -->
     </a-entity>
   </a-scene>
 </body>
