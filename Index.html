@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>WebAR 全息投影</title>
+  <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
+
+  <script>
+    // 1. 平滑 Billboard：永遠面向鏡頭，而且用 slerp 緩衝不會抖動
+    AFRAME.registerComponent('smooth-billboard', {
+      init: function () {
+        this._camPos = new THREE.Vector3();
+        this._worldPos = new THREE.Vector3();
+        this._parentQuat = new THREE.Quaternion();
+        this._targetWorldQuat = new THREE.Quaternion();
+        this._targetLocalQuat = new THREE.Quaternion();
+        this._lookMatrix = new THREE.Matrix4();
+        this._up = new THREE.Vector3(0, 1, 0);
+      },
+      tick: function () {
+        const scene = this.el.sceneEl;
+        if (!scene || !scene.camera) return;
+        const obj = this.el.object3D;
+        const parent = obj.parent;
+        if (!parent) return;
+
+        scene.camera.getWorldPosition(this._camPos);
+        obj.getWorldPosition(this._worldPos);
+
+        // 讓平面正面 (+Z) 朝向鏡頭
+        this._lookMatrix.lookAt(this._camPos, this._worldPos, this._up);
+        this._targetWorldQuat.setFromRotationMatrix(this._lookMatrix);
+
+        // 轉換到圖片錨點的座標系並平滑旋轉
+        parent.getWorldQuaternion(this._parentQuat);
+        this._targetLocalQuat.copy(this._parentQuat).invert().multiply(this._targetWorldQuat);
+        obj.quaternion.slerp(this._targetLocalQuat, 0.14);
+      }
+    });
+
+    // 2. 乾淨的原色微透動畫（保留水彩原色 + 細緻邊緣淡化 + 柔和掃描微光）
+    AFRAME.registerComponent('clean-holo-video', {
+      schema: {
+        src: { type: 'string', default: '#holo-video' },
+        opacity: { type: 'number', default: 0.94 },
+        sheenStrength: { type: 'number', default: 0.10 }
+      },
+      init: function () {
+        const video = document.querySelector(this.data.src);
+        if (!video) return;
+
+        const videoTex = new THREE.VideoTexture(video);
+        videoTex.minFilter = THREE.LinearFilter;
+        videoTex.magFilter = THREE.LinearFilter;
+        if (THREE.SRGBColorSpace) {
+          videoTex.colorSpace = THREE.SRGBColorSpace;
+        }
+
+        this.uniforms = {
+          uMap: { value: videoTex },
+          uTime: { value: 0 },
+          uOpacity: { value: this.data.opacity },
+          uSheen: { value: this.data.sheenStrength }
+        };
+
+        const material = new THREE.ShaderMaterial({
+          uniforms: this.uniforms,
+          transparent: true,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          blending: THREE.NormalBlending,
+          vertexShader: `
+            varying vec2 vUv;
+            void main() {
+              vUv = uv;
+              gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+          `,
+          fragmentShader: `
+            uniform sampler2D uMap;
+            uniform float uTime;
+            uniform float uOpacity;
+            uniform float uSheen;
+            varying vec2 vUv;
+
+            void main() {
+              vec4 tex = texture2D(uMap, vUv);
+
+              // 柔和的全息光帶由下往上慢慢掃過
+              float sweep = smoothstep(0.94, 1.0, sin(vUv.y * 3.14159 - uTime * 1.4));
+              vec3 color = tex.rgb + vec3(0.75, 0.95, 1.0) * sweep * uSheen;
+
+              // 淡化四邊，讓浮空畫面更自然
+              float edgeX = smoothstep(0.0, 0.03, vUv.x) * smoothstep(1.0, 0.97, vUv.x);
+              float edgeY = smoothstep(0.0, 0.03, vUv.y) * smoothstep(1.0, 0.97, vUv.y);
+              float alpha = edgeX * edgeY * uOpacity;
+
+              gl_FragColor = vec4(color, alpha);
+            }
+          `
+        });
+
+        const applyMaterial = () => {
+          const mesh = this.el.getObject3D('mesh');
+          if (mesh) mesh.material = material;
+        };
+        applyMaterial();
+        this.el.addEventListener('object3dset', applyMaterial);
+      },
+      tick: function (time) {
+        if (this.uniforms) {
+          this.uniforms.uTime.value = time * 0.001;
+        }
+      }
+    });
+
+    // 3. 偵測到圖片自動播放、移開暫停
+    AFRAME.registerComponent('target-video-control', {
+      init: function () {
+        const video = document.querySelector('#holo-video');
+        const hint = document.querySelector('#hint');
+        this.el.addEventListener('targetFound', () => {
+          video.play().catch(() => {});
+          if (hint) hint.style.opacity = '0';
+        });
+        this.el.addEventListener('targetLost', () => {
+          video.pause();
+          if (hint) hint.style.opacity = '1';
+        });
+      }
+    });
+  </script>
+
+  <style>
+    body { margin: 0; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
+    #hint {
+      position: fixed;
+      top: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0, 0, 0, 0.55);
+      color: #fff;
+      padding: 8px 18px;
+      border-radius: 999px;
+      font-size: 14px;
+      z-index: 10;
+      transition: opacity 0.3s ease;
+      pointer-events: none;
+    }
+    #sound-btn {
+      position: fixed;
+      bottom: 24px;
+      right: 20px;
+      z-index: 20;
+      border: 1px solid rgba(255, 255, 255, 0.5);
+      background: rgba(0, 0, 0, 0.6);
+      color: #fff;
+      padding: 10px 18px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div id="hint">請將鏡頭對準 2D 圖片</div>
+  <button id="sound-btn" type="button">🔇 開啟聲音</button>
+
+  <!-- 關鍵防抖參數：filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 10; -->
+  <a-scene
+    mindar-image="imageTargetSrc: ./targets.mind; uiScanning: no; filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 10;"
+    vr-mode-ui="enabled: false"
+    device-orientation-permission-ui="enabled: false">
+
+    <a-assets>
+      <video id="holo-video" src="./hologram.mp4"
+             preload="auto" loop muted playsinline webkit-playsinline
+             crossorigin="anonymous"></video>
+    </a-assets>
+
+    <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
+
+    <a-entity mindar-image-target="targetIndex: 0" target-video-control>
+      <!-- 外層負責平滑面向鏡頭 + 懸浮高度 -->
+      <a-entity position="0 0 0.42"
+                smooth-billboard
+                animation="property: position; from: 0 0 0.38; to: 0 0 0.48; dir: alternate; loop: true; dur: 2400; easing: easeInOutSine">
+        <a-plane width="1" height="1.55"
+                 clean-holo-video="src: #holo-video; opacity: 0.94; sheenStrength: 0.10">
+        </a-plane>
+      </a-entity>
+    </a-entity>
+  </a-scene>
+
+  <script>
+    const soundBtn = document.getElementById('sound-btn');
+    const holoVideo = document.getElementById('holo-video');
+    soundBtn.addEventListener('click', () => {
+      holoVideo.muted = !holoVideo.muted;
+      if (!holoVideo.muted) {
+        holoVideo.play().catch(() => {});
+        soundBtn.textContent = '🔊 靜音';
+      } else {
+        soundBtn.textContent = '🔇 開啟聲音';
+      }
+    });
+  </script>
+</body>
+</html>
