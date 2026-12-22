@@ -176,22 +176,67 @@
       }
     });
 
-    // 4. 飛機從「左後方遠處」大幅斜向飛往「右前方攝影機方向」
-    AFRAME.registerComponent('plane-fly-diagonal', {
+    // 4. 飛機每次飛完自動隨機選擇「左 → 右」或「右 → 左」，斜向朝鏡頭飛近
+    AFRAME.registerComponent('plane-fly-random-diagonal', {
       schema: {
-        startX: { type: 'number', default: -1.10 },
-        endX: { type: 'number', default: 1.00 },
-        startY: { type: 'number', default: 0.28 },
-        endY: { type: 'number', default: 0.56 },
-        startZ: { type: 'number', default: -0.95 }, // 起點較遠，營造從遠方飛來的透視感
-        endZ: { type: 'number', default: 0.18 },    // 斜向飛向攝影機
         duration: { type: 'number', default: 5.5 }
+      },
+      init: function () {
+        this.t = 0;
+        this.pickNewPass();
+      },
+      pickNewPass: function () {
+        const goRight = Math.random() < 0.5;
+        this.startX = goRight ? -1.10 : 1.05;
+        this.endX = goRight ? 1.05 : -1.10;
+
+        // 每次微幅隨機變化起降高度，看起來更自然
+        this.startY = 0.26 + Math.random() * 0.10;
+        this.endY = 0.50 + Math.random() * 0.10;
+
+        // 從遠處後方斜向飛往攝影機方向
+        this.startZ = -0.95;
+        this.endZ = 0.18;
+
+        const dx = this.endX - this.startX;
+        const dz = this.endZ - this.startZ;
+        this.yaw = Math.atan2(dx, dz);
+        this.roll = goRight ? 0.10 : -0.10;
+      },
+      tick: function (time, delta) {
+        if (!delta) return;
+        this.t += (delta / 1000) / this.data.duration;
+        if (this.t > 1) {
+          this.t = 0;
+          this.pickNewPass();
+        }
+
+        const x = THREE.MathUtils.lerp(this.startX, this.endX, this.t);
+        const y = THREE.MathUtils.lerp(this.startY, this.endY, this.t);
+        const z = THREE.MathUtils.lerp(this.startZ, this.endZ, this.t);
+
+        this.el.object3D.position.set(x, y, z);
+        this.el.object3D.rotation.set(-0.14, this.yaw, this.roll);
+      }
+    });
+
+    // 5. 藍衣小人跟隨圖片中旅客的方向：從左下前景斜走向右側機場大門
+    AFRAME.registerComponent('man-walk-with-crowd', {
+      schema: {
+        startX: { type: 'number', default: -0.24 },
+        endX: { type: 'number', default: 0.20 },
+        startY: { type: 'number', default: -0.45 },
+        endY: { type: 'number', default: -0.42 },
+        startZ: { type: 'number', default: 0.14 },
+        endZ: { type: 'number', default: -0.06 },
+        duration: { type: 'number', default: 4.5 },
+        yawOffset: { type: 'number', default: 0 } // 若身體方向需要微調，可改 180 / 90 / -90
       },
       init: function () {
         this.t = 0;
         const dx = this.data.endX - this.data.startX;
         const dz = this.data.endZ - this.data.startZ;
-        this.yaw = Math.atan2(dx, dz);
+        this.yaw = Math.atan2(dx, dz) + THREE.MathUtils.degToRad(this.data.yawOffset);
       },
       tick: function (time, delta) {
         if (!delta) return;
@@ -203,40 +248,7 @@
         const z = THREE.MathUtils.lerp(this.data.startZ, this.data.endZ, this.t);
 
         this.el.object3D.position.set(x, y, z);
-        // 微微仰角爬升＋小幅側傾，機頭精準對準斜飛方向
-        this.el.object3D.rotation.set(-0.14, this.yaw, 0.10);
-      }
-    });
-
-    // 5. 男人改在下方圖片廣場上「左右橫走」（左 ↔ 右）並自動轉身
-    AFRAME.registerComponent('man-walk-horizontal', {
-      schema: {
-        range: { type: 'number', default: 0.26 },     // 左右走路範圍（剛好在圖片寬度內）
-        y: { type: 'number', default: -0.44 },        // 站在廣場地面
-        z: { type: 'number', default: 0.08 },         // 保持在圖片前方一點，不穿模
-        walkSpeed: { type: 'number', default: 0.14 },
-        yawOffset: { type: 'number', default: 0 }     // 若人物面對方向相反，改 180
-      },
-      init: function () {
-        this.x = -this.data.range;
-        this.dir = 1; // 1 = 向右走，-1 = 向左走
-      },
-      tick: function (time, delta) {
-        if (!delta) return;
-        const dt = delta / 1000;
-
-        this.x += this.dir * this.data.walkSpeed * dt;
-        if (this.x > this.data.range) {
-          this.x = this.data.range;
-          this.dir = -1;
-        } else if (this.x < -this.data.range) {
-          this.x = -this.data.range;
-          this.dir = 1;
-        }
-
-        this.el.object3D.position.set(this.x, this.data.y, this.data.z);
-        const baseYaw = this.dir === 1 ? Math.PI / 2 : -Math.PI / 2;
-        this.el.object3D.rotation.set(0, baseYaw + THREE.MathUtils.degToRad(this.data.yawOffset), 0);
+        this.el.object3D.rotation.set(0, this.yaw, 0);
       }
     });
 
@@ -349,7 +361,7 @@
   <div id="start-overlay">
     <div style="font-size: 22px; font-weight: 600;">AR_香港文化體驗</div>
     <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">點擊後請允許相機權限並對準目標圖片</div>
-    <button id="start-btn">開始體驗 v7</button>
+    <button id="start-btn">開始體驗 v8</button>
   </div>
 
   <div id="scan-hint">請將鏡頭對準目標圖片</div>
@@ -380,18 +392,18 @@
       <!-- 背景層：hologram.mp4 -->
       <a-entity direct-video-texture="video: #holoVid" position="0 0 -0.15" scale="1 1 1"></a-entity>
 
-      <!-- 3D 客機：從遠處左後方(-1.10, 0.28, -0.95) 斜向飛往右前方攝影機(1.00, 0.56, 0.18) -->
+      <!-- 3D 客機：每次飛完自動隨機 左→右 或 右→左 斜向飛向攝影機 -->
       <a-entity
         id="flyingPlane"
-        plane-fly-diagonal="startX: -1.10; endX: 1.00; startY: 0.28; endY: 0.56; startZ: -0.95; endZ: 0.18; duration: 5.5;"
+        plane-fly-random-diagonal="duration: 5.5;"
       >
         <a-gltf-model src="./plane.glb" auto-fit="size: 0.34"></a-gltf-model>
       </a-entity>
 
-      <!-- 3D 走路男人：在下方圖片廣場左右橫走 -->
+      <!-- 3D 走路男人：跟隨畫中人群方向，從左下前景斜走向右側機場大門 -->
       <a-entity
         id="walkingMan"
-        man-walk-horizontal="range: 0.26; y: -0.44; z: 0.08; walkSpeed: 0.14; yawOffset: 0;"
+        man-walk-with-crowd="startX: -0.24; endX: 0.20; startY: -0.45; endY: -0.42; startZ: 0.14; endZ: -0.06; duration: 4.5; yawOffset: 0;"
       >
         <a-gltf-model
           src="./man.glb"
