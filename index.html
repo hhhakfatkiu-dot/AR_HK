@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>WebAR 穩定全息投影</title>
+  <title>WebAR 固定位置＋同步旋轉</title>
 
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
@@ -22,7 +22,6 @@
       display: none !important;
     }
 
-    /* 不可使用 display:none，避免 Android Chrome 停止解碼影片畫面 */
     #holoVid {
       position: fixed;
       width: 1px;
@@ -82,45 +81,40 @@
     let isStarted = false;
     let needsSnap = true;
 
-    // 1. 世界座標解耦＋防抖平滑＋永遠直立面向鏡頭（Billboard）
-    AFRAME.registerComponent('floating-hologram-follower', {
+    // 1. 只同步「旋轉」角度，完全不改變畫面上的位置！（零位置抖動）
+    AFRAME.registerComponent('rotation-only-follower', {
       schema: {
         anchor: { type: 'selector' },
-        posSmooth: { type: 'number', default: 0.08 },
-        scaleSmooth: { type: 'number', default: 0.08 },
-        deadZone: { type: 'number', default: 0.015 }
+        rotSmooth: { type: 'number', default: 0.1 },   // 旋轉平滑度（0.05 更穩，0.2 更跟手）
+        onlyY: { type: 'boolean', default: false }     // true = 只左右轉；false = 三軸跟著圖片轉
       },
       init: function () {
-        this.targetPos = new THREE.Vector3();
-        this.targetScale = new THREE.Vector3();
-        this.camPos = new THREE.Vector3();
+        this.targetQuat = new THREE.Quaternion();
+        this.euler = new THREE.Euler(0, 0, 0, 'YXZ');
       },
       tick: function () {
         if (!isTargetVisible || !this.data.anchor) return;
-        const camera = this.el.sceneEl.camera;
-        if (!camera) return;
 
-        this.data.anchor.object3D.getWorldPosition(this.targetPos);
-        this.data.anchor.object3D.getWorldScale(this.targetScale);
-        camera.getWorldPosition(this.camPos);
+        // 讀取目標圖片的世界旋轉（Quaternion）
+        this.data.anchor.object3D.getWorldQuaternion(this.targetQuat);
 
-        if (needsSnap) {
-          this.el.object3D.position.copy(this.targetPos);
-          this.el.object3D.scale.copy(this.targetScale);
-          needsSnap = false;
-        } else {
-          const dist = this.el.object3D.position.distanceTo(this.targetPos);
-          const posFactor = dist < this.data.deadZone ? this.data.posSmooth * 0.25 : this.data.posSmooth;
-
-          this.el.object3D.position.lerp(this.targetPos, posFactor);
-          this.el.object3D.scale.lerp(this.targetScale, this.data.scaleSmooth);
+        if (this.data.onlyY) {
+          // 只取水平 Y 軸轉角，保持永遠直立
+          this.euler.setFromQuaternion(this.targetQuat, 'YXZ');
+          this.targetQuat.setFromEuler(new THREE.Euler(0, this.euler.y, 0, 'YXZ'));
         }
 
-        this.el.object3D.lookAt(this.camPos);
+        if (needsSnap) {
+          this.el.object3D.quaternion.copy(this.targetQuat);
+          needsSnap = false;
+        } else {
+          // 平滑旋轉插值
+          this.el.object3D.quaternion.slerp(this.targetQuat, this.data.rotSmooth);
+        }
       }
     });
 
-    // 2. Three.js 直接綁定 VideoTexture（對應 1222x1888 原始比例 0.647 : 1）
+    // 2. Three.js 直接綁定 hologram.mp4（1222x1888 原始比例 0.647 : 1）
     AFRAME.registerComponent('direct-video-texture', {
       schema: {
         video: { type: 'selector' }
@@ -138,10 +132,7 @@
           map: this.texture,
           side: THREE.DoubleSide,
           transparent: true,
-          opacity: 1.0,
-          // 若影片為純黑背景，取消下面兩行註解即可變透明發光全息投影：
-          // blending: THREE.AdditiveBlending,
-          // depthWrite: false,
+          opacity: 1.0
         });
 
         this.el.setObject3D('mesh', new THREE.Mesh(
@@ -158,7 +149,7 @@
     });
 
     // 3. 控制顯示／隱藏與影片播放
-    AFRAME.registerComponent('target-video-ctrl', {
+    AFRAME.registerComponent('target-ctrl', {
       schema: {
         video: { type: 'selector' },
         holo: { type: 'selector' }
@@ -193,7 +184,6 @@
       }
     });
 
-    // 4. 點擊啟動＋自動檢查 hologram.mp4
     window.addEventListener('DOMContentLoaded', () => {
       const startOverlay = document.getElementById('start-overlay');
       const startBtn = document.getElementById('start-btn');
@@ -201,22 +191,8 @@
       const video = document.getElementById('holoVid');
       const sceneEl = document.querySelector('a-scene');
 
-      fetch('./hologram.mp4', { method: 'HEAD' })
-        .then((res) => {
-          if (!res.ok) {
-            scanHint.textContent = '找不到 hologram.mp4（HTTP ' + res.status + '），請確認檔名與位置';
-            scanHint.style.display = 'block';
-          }
-        })
-        .catch(() => {});
-
-      video.addEventListener('error', () => {
-        scanHint.textContent = 'hologram.mp4 無法解碼：請重新轉成標準 H.264 (yuv420p) MP4';
-        scanHint.style.display = 'block';
-      });
-
       sceneEl.addEventListener('arReady', () => {
-        if (isStarted && !isTargetVisible && scanHint.textContent === '相機啟動中...') {
+        if (isStarted && !isTargetVisible) {
           scanHint.textContent = '請將鏡頭對準目標圖片';
           scanHint.style.display = 'block';
         }
@@ -230,10 +206,8 @@
       startBtn.addEventListener('click', () => {
         isStarted = true;
         startOverlay.style.display = 'none';
-        if (scanHint.style.display !== 'block') {
-          scanHint.textContent = '相機啟動中...';
-          scanHint.style.display = 'block';
-        }
+        scanHint.textContent = '相機啟動中...';
+        scanHint.style.display = 'block';
 
         video.muted = true;
         video.load();
@@ -256,8 +230,8 @@
   ></video>
 
   <div id="start-overlay">
-    <div style="font-size: 20px; font-weight: 600;">WebAR 全息投影體驗</div>
-    <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">點擊後請允許相機權限並對準目標圖片</div>
+    <div style="font-size: 20px; font-weight: 600;">WebAR 3D 旋轉展示</div>
+    <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">對準圖片後，投影會固定在畫面中央並同步旋轉</div>
     <button id="start-btn">開始體驗</button>
   </div>
 
@@ -269,24 +243,36 @@
     vr-mode-ui="enabled: false"
     device-orientation-permission-ui="enabled: false"
   >
-    <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
+    <!-- 若改用 3D 模型，可把 model.glb 放在同資料夾 -->
+    <a-camera position="0 0 0" look-controls="enabled: false">
+      <!--
+        重點：#holoRig 直接掛在 <a-camera> 裡面的 position="0 0 -2.2"
+        代表它「永遠鎖死在手機畫面正中央」，不會跟著圖片抖動位移！
+        想讓物件在螢幕上大一點，把 -2.2 改成 -1.6；小一點改成 -2.8
+      -->
+      <a-entity
+        id="holoRig"
+        position="0 0 -2.2"
+        visible="false"
+        rotation-only-follower="anchor: #holoAnchor; rotSmooth: 0.1; onlyY: false;"
+      >
+        <!-- 目前先顯示你的 hologram.mp4（比例 1222x1888） -->
+        <a-entity direct-video-texture="video: #holoVid" scale="1.2 1.2 1"></a-entity>
 
-    <!-- 追蹤層：隱形錨點往圖片法線抬高 0.5 -->
+        <!--
+          【之後想換成真正的 3D 模型 (.glb)】
+          把上面那行註解掉，改打開下面這行即可（記得把 model.glb 放到同資料夾）：
+          <a-gltf-model src="./model.glb" position="0 -0.3 0" scale="0.5 0.5 0.5"></a-gltf-model>
+        -->
+      </a-entity>
+    </a-camera>
+
+    <!-- 追蹤層：只用來讀取圖片的「旋轉角度」 -->
     <a-entity
       mindar-image-target="targetIndex: 0"
-      target-video-ctrl="video: #holoVid; holo: #holoRig"
+      target-ctrl="video: #holoVid; holo: #holoRig"
     >
-      <a-entity id="holoAnchor" position="0 0 0.5"></a-entity>
-    </a-entity>
-
-    <!-- 全息投影層：獨立於追蹤層外，防抖＋永遠直立面向鏡頭 -->
-    <a-entity
-      id="holoRig"
-      visible="false"
-      floating-hologram-follower="anchor: #holoAnchor; posSmooth: 0.08; scaleSmooth: 0.08; deadZone: 0.015;"
-    >
-      <!-- 想放大或縮小整體大小，直接調整 scale="1 1 1"（例如 "1.3 1.3 1"） -->
-      <a-entity direct-video-texture="video: #holoVid" scale="1.3 1.3 1"></a-entity>
+      <a-entity id="holoAnchor"></a-entity>
     </a-entity>
   </a-scene>
 </body>
