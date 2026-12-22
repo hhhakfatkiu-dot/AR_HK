@@ -8,45 +8,12 @@
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
 
   <script>
-    // 1. 安全平滑 Billboard：永遠面向鏡頭，加上防呆避免算出錯誤角度
-    AFRAME.registerComponent('smooth-billboard', {
-      init: function () {
-        this._camPos = new THREE.Vector3();
-        this._worldPos = new THREE.Vector3();
-        this._parentQuat = new THREE.Quaternion();
-        this._targetWorldQuat = new THREE.Quaternion();
-        this._targetLocalQuat = new THREE.Quaternion();
-        this._lookMatrix = new THREE.Matrix4();
-        this._up = new THREE.Vector3(0, 1, 0);
-      },
-      tick: function () {
-        const scene = this.el.sceneEl;
-        if (!scene || !scene.camera) return;
-        const obj = this.el.object3D;
-        const parent = obj.parent;
-        if (!parent || !parent.visible) return;
-
-        parent.updateMatrixWorld(true);
-        scene.camera.getWorldPosition(this._camPos);
-        obj.getWorldPosition(this._worldPos);
-
-        if (this._camPos.distanceToSquared(this._worldPos) < 0.0001) return;
-
-        this._lookMatrix.lookAt(this._camPos, this._worldPos, this._up);
-        this._targetWorldQuat.setFromRotationMatrix(this._lookMatrix);
-
-        parent.getWorldQuaternion(this._parentQuat);
-        this._targetLocalQuat.copy(this._parentQuat).invert().multiply(this._targetWorldQuat);
-        obj.quaternion.slerp(this._targetLocalQuat, 0.16);
-      }
-    });
-
-    // 2. 乾淨的原色微透動畫（保留水彩原色 + 細緻邊緣淡化 + 柔和掃描微光）
+    // 乾淨的半透明浮空動畫（保留原色，加上非常柔和的邊緣與微光掃描）
     AFRAME.registerComponent('clean-holo-video', {
       schema: {
         src: { type: 'string', default: '#holo-video' },
-        opacity: { type: 'number', default: 0.94 },
-        sheenStrength: { type: 'number', default: 0.10 }
+        opacity: { type: 'number', default: 0.94 },       // 整體透明度 (0.85~1.0)
+        sheenStrength: { type: 'number', default: 0.12 }  // 微弱掃描光澤 (0 = 完全不加)
       },
       init: function () {
         const video = document.querySelector(this.data.src);
@@ -71,6 +38,7 @@
           transparent: true,
           depthWrite: false,
           side: THREE.DoubleSide,
+          // 關鍵修正：用 NormalBlending 保留原本漂亮的水彩顏色
           blending: THREE.NormalBlending,
           vertexShader: `
             varying vec2 vUv;
@@ -88,9 +56,12 @@
 
             void main() {
               vec4 tex = texture2D(uMap, vUv);
+
+              // 非常細緻、幾乎不干擾畫面的全息光帶（慢速由下往上掃）
               float sweep = smoothstep(0.94, 1.0, sin(vUv.y * 3.14159 - uTime * 1.4));
               vec3 color = tex.rgb + vec3(0.75, 0.95, 1.0) * sweep * uSheen;
 
+              // 柔和淡化四邊，讓浮空畫面自然融入背景
               float edgeX = smoothstep(0.0, 0.03, vUv.x) * smoothstep(1.0, 0.97, vUv.x);
               float edgeY = smoothstep(0.0, 0.03, vUv.y) * smoothstep(1.0, 0.97, vUv.y);
               float alpha = edgeX * edgeY * uOpacity;
@@ -114,18 +85,18 @@
       }
     });
 
-    // 3. 偵測到圖片自動播放、移開暫停，並更新上方狀態文字
+    // 偵測到圖片自動播放、移開暫停
     AFRAME.registerComponent('target-video-control', {
       init: function () {
         const video = document.querySelector('#holo-video');
         const hint = document.querySelector('#hint');
         this.el.addEventListener('targetFound', () => {
           video.play().catch(() => {});
-          if (hint) hint.textContent = '✅ 已偵測到圖片！';
+          if (hint) hint.style.opacity = '0';
         });
         this.el.addEventListener('targetLost', () => {
           video.pause();
-          if (hint) hint.textContent = '📷 請將鏡頭對準 2D 圖片';
+          if (hint) hint.style.opacity = '1';
         });
       }
     });
@@ -138,14 +109,14 @@
       top: 20px;
       left: 50%;
       transform: translateX(-50%);
-      background: rgba(0, 0, 0, 0.65);
+      background: rgba(0, 0, 0, 0.55);
       color: #fff;
       padding: 8px 18px;
       border-radius: 999px;
       font-size: 14px;
-      z-index: 20;
+      z-index: 10;
+      transition: opacity 0.3s ease;
       pointer-events: none;
-      white-space: nowrap;
     }
     #sound-btn {
       position: fixed;
@@ -164,12 +135,11 @@
   </style>
 </head>
 <body>
-  <div id="hint">⏳ AR 載入中…</div>
+  <div id="hint">請將鏡頭對準 2D 圖片</div>
   <button id="sound-btn" type="button">🔇 開啟聲音</button>
 
   <a-scene
-    id="ar-scene"
-    mindar-image="imageTargetSrc: ./targets.mind; uiScanning: yes; filterMinCF: 0.001; filterBeta: 1; missTolerance: 10;"
+    mindar-image="imageTargetSrc: ./targets.mind; uiScanning: no;"
     vr-mode-ui="enabled: false"
     device-orientation-permission-ui="enabled: false">
 
@@ -182,29 +152,24 @@
     <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
 
     <a-entity mindar-image-target="targetIndex: 0" target-video-control>
-      <a-entity position="0 0 0.42"
-                smooth-billboard
-                animation="property: position; from: 0 0 0.38; to: 0 0 0.48; dir: alternate; loop: true; dur: 2400; easing: easeInOutSine">
-        <a-plane width="1" height="1.55"
-                 clean-holo-video="src: #holo-video; opacity: 0.94; sheenStrength: 0.10">
-        </a-plane>
-      </a-entity>
+      <!-- 1. 淡淡的浮空陰影層（增加立體懸浮距離感） -->
+      <a-plane width="0.98" height="1.38"
+               position="0 0 0.01"
+               material="color: #000000; opacity: 0.22; transparent: true; side: double;">
+      </a-plane>
+
+      <!-- 2. 平行浮在圖片上方的原色動畫（目前先用直式約 3:4 比例） -->
+      <a-plane width="1" height="1.4"
+               position="0 0 0.16"
+               clean-holo-video="src: #holo-video; opacity: 0.94; sheenStrength: 0.12"
+               animation="property: position; from: 0 0 0.14; to: 0 0 0.22; dir: alternate; loop: true; dur: 2200; easing: easeInOutSine">
+      </a-plane>
     </a-entity>
   </a-scene>
 
   <script>
-    const sceneEl = document.getElementById('ar-scene');
-    const hintEl = document.getElementById('hint');
     const soundBtn = document.getElementById('sound-btn');
     const holoVideo = document.getElementById('holo-video');
-
-    sceneEl.addEventListener('arReady', () => {
-      hintEl.textContent = '📷 請將鏡頭對準 2D 圖片';
-    });
-    sceneEl.addEventListener('arError', () => {
-      hintEl.textContent = '❌ 載入失敗（請檢查相機權限或 targets.mind）';
-    });
-
     soundBtn.addEventListener('click', () => {
       holoVideo.muted = !holoVideo.muted;
       if (!holoVideo.muted) {
