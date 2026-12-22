@@ -202,7 +202,7 @@
       const sceneEl = document.querySelector('a-scene');
 
       video.addEventListener('error', () => {
-        scanHint.textContent = '讀取 animation.mp4 失敗：請檢查檔名大小寫或 H.264 編碼';
+        scanHint.textContent = '讀取 hologram.mp4 失敗：請檢查檔名大小寫或 H.264 編碼';
         scanHint.style.display = 'block';
       });
 
@@ -236,7 +236,7 @@
 <body>
   <video
     id="holoVid"
-    src="./animation.mp4"
+    src="./hologram.mp4"
     preload="auto"
     loop
     muted
