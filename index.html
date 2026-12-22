@@ -81,36 +81,28 @@
     let isStarted = false;
     let needsLockPosition = true;
 
-    // 1. 固定在手機畫面正中央（位置完全鎖死不抖），只平滑同步圖片旋轉角度
-    AFRAME.registerComponent('center-locked-rotator', {
+    // 1. 鎖定位置不動（保證在畫面內＋零位移抖動），只平滑同步旋轉角度
+    AFRAME.registerComponent('lock-pos-follow-rot', {
       schema: {
         anchor: { type: 'selector' },
-        rotSmooth: { type: 'number', default: 0.1 },   // 旋轉平滑度（越小越穩）
+        rotSmooth: { type: 'number', default: 0.1 },   // 越小越穩
         onlyY: { type: 'boolean', default: false }     // true = 只左右轉；false = 三軸跟著圖片轉
       },
       init: function () {
         this.anchorPos = new THREE.Vector3();
         this.anchorScale = new THREE.Vector3();
         this.targetQuat = new THREE.Quaternion();
-        this.camPos = new THREE.Vector3();
-        this.camDir = new THREE.Vector3();
         this.euler = new THREE.Euler(0, 0, 0, 'YXZ');
       },
       tick: function () {
         if (!isTargetVisible || !this.data.anchor) return;
-        const camera = this.el.sceneEl.camera;
-        if (!camera) return;
 
-        // 剛偵測到圖片時，自動抓 MindAR 的真實距離與比例，鎖定在畫面正中央
+        // 剛偵測到圖片時，直接複製錨點當下真實位置與比例並「鎖死」
         if (needsLockPosition) {
           this.data.anchor.object3D.getWorldPosition(this.anchorPos);
           this.data.anchor.object3D.getWorldScale(this.anchorScale);
-          camera.getWorldPosition(this.camPos);
-          camera.getWorldDirection(this.camDir);
-
-          const dist = this.anchorPos.distanceTo(this.camPos);
-          if (dist > 0.01) {
-            this.el.object3D.position.copy(this.camPos).addScaledVector(this.camDir, dist);
+          if (this.anchorPos.length() > 0.01) {
+            this.el.object3D.position.copy(this.anchorPos);
             this.el.object3D.scale.copy(this.anchorScale);
             this.data.anchor.object3D.getWorldQuaternion(this.targetQuat);
             this.el.object3D.quaternion.copy(this.targetQuat);
@@ -119,7 +111,7 @@
           return;
         }
 
-        // 之後位置完全不動，只平滑更新「旋轉角度」
+        // 之後位置固定不動，只平滑更新「旋轉角度」
         this.data.anchor.object3D.getWorldQuaternion(this.targetQuat);
         if (this.data.onlyY) {
           this.euler.setFromQuaternion(this.targetQuat, 'YXZ');
@@ -250,4 +242,36 @@
     <button id="start-btn">開始體驗</button>
   </div>
 
-  <div id="scan-hint">請將
+  <div id="scan-hint">請將鏡頭對準目標圖片</div>
+
+  <a-scene
+    mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 15;"
+    renderer="colorManagement: true;"
+    vr-mode-ui="enabled: false"
+    device-orientation-permission-ui="enabled: false"
+  >
+    <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
+
+    <!-- 追蹤層：隱形錨點稍微抬高 -->
+    <a-entity
+      mindar-image-target="targetIndex: 0"
+      target-ctrl="video: #holoVid; holo: #holoRig"
+    >
+      <a-entity id="holoAnchor" position="0 0 0.5"></a-entity>
+    </a-entity>
+
+    <!-- 投影層：偵測後鎖定位置不動，只平滑同步旋轉角度 -->
+    <a-entity
+      id="holoRig"
+      visible="false"
+      lock-pos-follow-rot="anchor: #holoAnchor; rotSmooth: 0.1; onlyY: false;"
+    >
+      <a-entity direct-video-texture="video: #holoVid" scale="1 1 1"></a-entity>
+
+      <!-- 之後要換成 3D 模型 (.glb)，把上面註解掉並打開這行：
+      <a-gltf-model src="./model.glb" position="0 -0.3 0" scale="0.5 0.5 0.5"></a-gltf-model>
+      -->
+    </a-entity>
+  </a-scene>
+</body>
+</html>
