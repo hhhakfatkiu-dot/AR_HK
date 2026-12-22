@@ -1,184 +1,98 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WebAR 全息投影</title>
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
 
   <script>
-    // 乾淨的半透明浮空動畫（保留原色，加上非常柔和的邊緣與微光掃描）
-    AFRAME.registerComponent('clean-holo-video', {
-      schema: {
-        src: { type: 'string', default: '#holo-video' },
-        opacity: { type: 'number', default: 0.94 },       // 整體透明度 (0.85~1.0)
-        sheenStrength: { type: 'number', default: 0.12 }  // 微弱掃描光澤 (0 = 完全不加)
-      },
+    // 1. 讓物件永遠面向鏡頭（Billboard 效果）
+    AFRAME.registerComponent('billboard', {
       init: function () {
-        const video = document.querySelector(this.data.src);
-        if (!video) return;
-
-        const videoTex = new THREE.VideoTexture(video);
-        videoTex.minFilter = THREE.LinearFilter;
-        videoTex.magFilter = THREE.LinearFilter;
-        if (THREE.SRGBColorSpace) {
-          videoTex.colorSpace = THREE.SRGBColorSpace;
-        }
-
-        this.uniforms = {
-          uMap: { value: videoTex },
-          uTime: { value: 0 },
-          uOpacity: { value: this.data.opacity },
-          uSheen: { value: this.data.sheenStrength }
-        };
-
-        const material = new THREE.ShaderMaterial({
-          uniforms: this.uniforms,
-          transparent: true,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-          // 關鍵修正：用 NormalBlending 保留原本漂亮的水彩顏色
-          blending: THREE.NormalBlending,
-          vertexShader: `
-            varying vec2 vUv;
-            void main() {
-              vUv = uv;
-              gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-            }
-          `,
-          fragmentShader: `
-            uniform sampler2D uMap;
-            uniform float uTime;
-            uniform float uOpacity;
-            uniform float uSheen;
-            varying vec2 vUv;
-
-            void main() {
-              vec4 tex = texture2D(uMap, vUv);
-
-              // 非常細緻、幾乎不干擾畫面的全息光帶（慢速由下往上掃）
-              float sweep = smoothstep(0.94, 1.0, sin(vUv.y * 3.14159 - uTime * 1.4));
-              vec3 color = tex.rgb + vec3(0.75, 0.95, 1.0) * sweep * uSheen;
-
-              // 柔和淡化四邊，讓浮空畫面自然融入背景
-              float edgeX = smoothstep(0.0, 0.03, vUv.x) * smoothstep(1.0, 0.97, vUv.x);
-              float edgeY = smoothstep(0.0, 0.03, vUv.y) * smoothstep(1.0, 0.97, vUv.y);
-              float alpha = edgeX * edgeY * uOpacity;
-
-              gl_FragColor = vec4(color, alpha);
-            }
-          `
-        });
-
-        const applyMaterial = () => {
-          const mesh = this.el.getObject3D('mesh');
-          if (mesh) mesh.material = material;
-        };
-        applyMaterial();
-        this.el.addEventListener('object3dset', applyMaterial);
+        this.camPos = new THREE.Vector3();
       },
-      tick: function (time) {
-        if (this.uniforms) {
-          this.uniforms.uTime.value = time * 0.001;
-        }
+      tick: function () {
+        const camera = this.el.sceneEl.camera;
+        if (!camera) return;
+        camera.getWorldPosition(this.camPos);
+        this.el.object3D.lookAt(this.camPos);
       }
     });
 
-    // 偵測到圖片自動播放、移開暫停
-    AFRAME.registerComponent('target-video-control', {
+    // 2. 全息投影材質（純黑背景變透明＋加法發光混合）
+    AFRAME.registerComponent('hologram-video', {
+      schema: { opacity: { type: 'number', default: 0.9 } },
       init: function () {
-        const video = document.querySelector('#holo-video');
-        const hint = document.querySelector('#hint');
+        this.el.addEventListener('materialtextureloaded', () => {
+          const mesh = this.el.getObject3D('mesh');
+          if (!mesh || !mesh.material) return;
+          mesh.material.transparent = true;
+          mesh.material.opacity = this.data.opacity;
+          mesh.material.blending = THREE.AdditiveBlending; // 黑底變透明＋發光
+          mesh.material.depthWrite = false;
+          mesh.material.side = THREE.DoubleSide;
+          mesh.material.needsUpdate = true;
+        });
+      }
+    });
+
+    // 3. 偵測到圖片自動播放影片，離開時暫停
+    AFRAME.registerComponent('target-video-ctrl', {
+      schema: { video: { type: 'selector' } },
+      init: function () {
         this.el.addEventListener('targetFound', () => {
-          video.play().catch(() => {});
-          if (hint) hint.style.opacity = '0';
+          if (this.data.video) this.data.video.play();
         });
         this.el.addEventListener('targetLost', () => {
-          video.pause();
-          if (hint) hint.style.opacity = '1';
+          if (this.data.video) this.data.video.pause();
         });
       }
     });
   </script>
 
   <style>
-    body { margin: 0; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
-    #hint {
-      position: fixed;
-      top: 20px;
-      left: 50%;
-      transform: translateX(-50%);
-      background: rgba(0, 0, 0, 0.55);
-      color: #fff;
-      padding: 8px 18px;
-      border-radius: 999px;
-      font-size: 14px;
-      z-index: 10;
-      transition: opacity 0.3s ease;
-      pointer-events: none;
-    }
-    #sound-btn {
-      position: fixed;
-      bottom: 24px;
-      right: 20px;
-      z-index: 20;
-      border: 1px solid rgba(255, 255, 255, 0.5);
-      background: rgba(0, 0, 0, 0.6);
-      color: #fff;
-      padding: 10px 18px;
-      border-radius: 999px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-    }
+    body { margin: 0; overflow: hidden; }
   </style>
 </head>
 <body>
-  <div id="hint">請將鏡頭對準 2D 圖片</div>
-  <button id="sound-btn" type="button">🔇 開啟聲音</button>
-
   <a-scene
-    mindar-image="imageTargetSrc: ./targets.mind; uiScanning: no;"
+    mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.001; filterBeta: 1;"
+    color-space="sRGB"
+    renderer="colorManagement: true; physicallyCorrectLights: true;"
     vr-mode-ui="enabled: false"
-    device-orientation-permission-ui="enabled: false">
-
+    device-orientation-permission-ui="enabled: false"
+  >
     <a-assets>
-      <video id="holo-video" src="./hologram.mp4"
-             preload="auto" loop muted playsinline webkit-playsinline
-             crossorigin="anonymous"></video>
+      <!-- iOS Safari 必須加上 playsinline 與 muted 才能自動內嵌播放 -->
+      <video
+        id="holoVid"
+        src="./animation.mp4"
+        preload="auto"
+        loop
+        muted
+        playsinline
+        webkit-playsinline
+        crossorigin="anonymous"
+      ></video>
     </a-assets>
 
     <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
 
-    <a-entity mindar-image-target="targetIndex: 0" target-video-control>
-      <!-- 1. 淡淡的浮空陰影層（增加立體懸浮距離感） -->
-      <a-plane width="0.98" height="1.38"
-               position="0 0 0.01"
-               material="color: #000000; opacity: 0.22; transparent: true; side: double;">
-      </a-plane>
-
-      <!-- 2. 平行浮在圖片上方的原色動畫（目前先用直式約 3:4 比例） -->
-      <a-plane width="1" height="1.4"
-               position="0 0 0.16"
-               clean-holo-video="src: #holo-video; opacity: 0.94; sheenStrength: 0.12"
-               animation="property: position; from: 0 0 0.14; to: 0 0 0.22; dir: alternate; loop: true; dur: 2200; easing: easeInOutSine">
-      </a-plane>
+    <!-- targetIndex: 0 對應 .mind 裡的第一張圖 -->
+    <a-entity mindar-image-target="targetIndex: 0" target-video-ctrl="video: #holoVid">
+      <!-- position="0 0 0.35" 代表浮在圖片前方/上方 0.35 單位 -->
+      <!-- width 與 height 請依你的影片長寬比調整（例如 16:9 可設 1 與 0.5625） -->
+      <a-plane
+        id="holoPlane"
+        position="0 0 0.35"
+        width="1"
+        height="1"
+        material="shader: flat; src: #holoVid; transparent: true;"
+        hologram-video="opacity: 0.9"
+        billboard
+      ></a-plane>
     </a-entity>
   </a-scene>
-
-  <script>
-    const soundBtn = document.getElementById('sound-btn');
-    const holoVideo = document.getElementById('holo-video');
-    soundBtn.addEventListener('click', () => {
-      holoVideo.muted = !holoVideo.muted;
-      if (!holoVideo.muted) {
-        holoVideo.play().catch(() => {});
-        soundBtn.textContent = '🔊 靜音';
-      } else {
-        soundBtn.textContent = '🔇 開啟聲音';
-      }
-    });
-  </script>
 </body>
 </html>
