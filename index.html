@@ -7,6 +7,7 @@
 
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/c-frame/aframe-extras@7.2.0/dist/aframe-extras.min.js"></script>
 
   <style>
     html, body {
@@ -79,61 +80,163 @@
   <script>
     let isTargetVisible = false;
     let isStarted = false;
-    let needsLockPosition = true;
+    let needsSnap = true;
 
-    // 1. 固定在手機畫面正中央（位置完全鎖死不抖），只平滑同步圖片旋轉角度
-    AFRAME.registerComponent('center-locked-rotator', {
+    // 1. 自動等比例縮放 .glb（重置後精準計算實際尺寸，避免骨架模型爆大）
+    AFRAME.registerComponent('auto-fit', {
       schema: {
-        anchor: { type: 'selector' },
-        rotSmooth: { type: 'number', default: 0.1 },   // 旋轉平滑度（越小越穩）
-        onlyY: { type: 'boolean', default: false }     // true = 只左右轉；false = 三軸跟著圖片轉
+        size: { type: 'number', default: 0.34 }
       },
       init: function () {
-        this.anchorPos = new THREE.Vector3();
-        this.anchorScale = new THREE.Vector3();
-        this.targetQuat = new THREE.Quaternion();
+        this.el.addEventListener('model-loaded', () => {
+          const obj = this.el.getObject3D('mesh');
+          if (!obj) return;
+          this.el.object3D.scale.set(1, 1, 1);
+          this.el.object3D.updateMatrixWorld(true);
+          const box = new THREE.Box3().setFromObject(obj);
+          const dim = new THREE.Vector3();
+          box.getSize(dim);
+          const maxDim = Math.max(dim.x, dim.y, dim.z);
+          if (maxDim > 0) {
+            const s = this.data.size / maxDim;
+            this.el.object3D.scale.set(s, s, s);
+          }
+        });
+      }
+    });
+
+    // 2. 自動尋找並播放 man.glb 的走路動畫
+    AFRAME.registerComponent('auto-play-walk', {
+      init: function () {
+        this.mixer = null;
+        this.el.addEventListener('model-loaded', (e) => {
+          const model = e.detail.model;
+          const animations = (model && model.animations) || [];
+          const hint = document.getElementById('scan-hint');
+
+          if (animations.length === 0) {
+            if (hint) {
+              hint.textContent = '提醒：這個 man.glb 檔案本身沒有內建任何走路動畫（所以維持 T-pose）';
+              hint.style.display = 'block';
+            }
+            return;
+          }
+
+          const walkClip =
+            animations.find((clip) => clip.name.toLowerCase().includes('walk')) ||
+            animations[0];
+
+          this.mixer = new THREE.AnimationMixer(model);
+          const action = this.mixer.clipAction(walkClip);
+          action.reset().setLoop(THREE.LoopRepeat).play();
+        });
+      },
+      tick: function (time, delta) {
+        if (this.mixer && delta) {
+          this.mixer.update(delta / 1000);
+        }
+      }
+    });
+
+    // 3. 世界座標解耦＋防抖平滑＋永遠直立面向鏡頭（Billboard）
+    AFRAME.registerComponent('floating-hologram-follower', {
+      schema: {
+        anchor: { type: 'selector' },
+        posSmooth: { type: 'number', default: 0.08 },
+        scaleSmooth: { type: 'number', default: 0.08 },
+        deadZone: { type: 'number', default: 0.015 }
+      },
+      init: function () {
+        this.targetPos = new THREE.Vector3();
+        this.targetScale = new THREE.Vector3();
         this.camPos = new THREE.Vector3();
-        this.camDir = new THREE.Vector3();
-        this.euler = new THREE.Euler(0, 0, 0, 'YXZ');
       },
       tick: function () {
         if (!isTargetVisible || !this.data.anchor) return;
         const camera = this.el.sceneEl.camera;
         if (!camera) return;
 
-        // 剛偵測到圖片時，自動抓 MindAR 的真實距離與比例，鎖定在畫面正中央
-        if (needsLockPosition) {
-          this.data.anchor.object3D.getWorldPosition(this.anchorPos);
-          this.data.anchor.object3D.getWorldScale(this.anchorScale);
-          camera.getWorldPosition(this.camPos);
-          camera.getWorldDirection(this.camDir);
+        this.data.anchor.object3D.getWorldPosition(this.targetPos);
+        this.data.anchor.object3D.getWorldScale(this.targetScale);
+        camera.getWorldPosition(this.camPos);
 
-          const dist = this.anchorPos.distanceTo(this.camPos);
-          if (dist > 0.01) {
-            this.el.object3D.position.copy(this.camPos).addScaledVector(this.camDir, dist);
-            this.el.object3D.scale.copy(this.anchorScale);
-            this.data.anchor.object3D.getWorldQuaternion(this.targetQuat);
-            this.el.object3D.quaternion.copy(this.targetQuat);
-            needsLockPosition = false;
-          }
-          return;
+        if (needsSnap) {
+          this.el.object3D.position.copy(this.targetPos);
+          this.el.object3D.scale.copy(this.targetScale);
+          needsSnap = false;
+        } else {
+          const dist = this.el.object3D.position.distanceTo(this.targetPos);
+          const posFactor = dist < this.data.deadZone ? this.data.posSmooth * 0.25 : this.data.posSmooth;
+
+          this.el.object3D.position.lerp(this.targetPos, posFactor);
+          this.el.object3D.scale.lerp(this.targetScale, this.data.scaleSmooth);
         }
 
-        // 之後位置完全不動，只平滑更新「旋轉角度」
-        this.data.anchor.object3D.getWorldQuaternion(this.targetQuat);
-        if (this.data.onlyY) {
-          this.euler.setFromQuaternion(this.targetQuat, 'YXZ');
-          this.targetQuat.setFromEuler(new THREE.Euler(0, this.euler.y, 0, 'YXZ'));
-        }
-        this.el.object3D.quaternion.slerp(this.targetQuat, this.data.rotSmooth);
+        this.el.object3D.lookAt(this.camPos);
       }
     });
 
-    // 2. Three.js 直接綁定 hologram.mp4（1222x1888 原始比例 0.647 : 1）
-    AFRAME.registerComponent('direct-video-texture', {
+    // 4. 飛機從「左後方遠處」斜向飛往「右前方攝錄機方向」
+    AFRAME.registerComponent('plane-fly-diagonal', {
       schema: {
-        video: { type: 'selector' }
+        startX: { type: 'number', default: -0.95 },
+        endX: { type: 'number', default: 0.95 },
+        startY: { type: 'number', default: 0.34 },
+        endY: { type: 'number', default: 0.46 },
+        startZ: { type: 'number', default: -0.45 }, // 較遠處
+        endZ: { type: 'number', default: 0.28 },    // 斜向飛向攝錄機
+        duration: { type: 'number', default: 6.0 }  // 飛一趟的秒數
       },
+      init: function () {
+        this.t = 0;
+        // 計算斜向飛行角度，讓機頭對準實際飛行方向
+        const dx = this.data.endX - this.data.startX;
+        const dz = this.data.endZ - this.data.startZ;
+        this.yaw = Math.atan2(dx, dz);
+      },
+      tick: function (time, delta) {
+        if (!delta) return;
+        this.t += (delta / 1000) / this.data.duration;
+        if (this.t > 1) this.t = 0;
+
+        const x = THREE.MathUtils.lerp(this.data.startX, this.data.endX, this.t);
+        const y = THREE.MathUtils.lerp(this.data.startY, this.data.endY, this.t);
+        const z = THREE.MathUtils.lerp(this.data.startZ, this.data.endZ, this.t);
+
+        this.el.object3D.position.set(x, y, z);
+        this.el.object3D.rotation.set(-0.08, this.yaw, 0.1);
+      }
+    });
+
+    // 5. 男人從「鏡頭方向」往「對面機場大樓」走去（縮回安全距離不撞鏡頭）
+    AFRAME.registerComponent('man-walk-away', {
+      schema: {
+        startZ: { type: 'number', default: 0.24 },
+        endZ: { type: 'number', default: -0.16 },
+        y: { type: 'number', default: -0.42 },
+        walkSpeed: { type: 'number', default: 0.12 },
+        yawOffset: { type: 'number', default: 180 } // 若變成倒著走，改成 0
+      },
+      init: function () {
+        this.z = this.data.startZ;
+      },
+      tick: function (time, delta) {
+        if (!delta) return;
+        const dt = delta / 1000;
+
+        this.z -= this.data.walkSpeed * dt;
+        if (this.z < this.data.endZ) {
+          this.z = this.data.startZ;
+        }
+
+        this.el.object3D.position.set(0, this.data.y, this.z);
+        this.el.object3D.rotation.set(0, THREE.MathUtils.degToRad(this.data.yawOffset), 0);
+      }
+    });
+
+    // 6. Three.js 直接綁定 hologram.mp4（1222x1888 原始比例 0.647 : 1）
+    AFRAME.registerComponent('direct-video-texture', {
+      schema: { video: { type: 'selector' } },
       init: function () {
         const video = this.data.video;
         if (!video) return;
@@ -163,8 +266,8 @@
       }
     });
 
-    // 3. 控制顯示／隱藏與影片播放
-    AFRAME.registerComponent('target-ctrl', {
+    // 7. 控制顯示／隱藏與影片播放
+    AFRAME.registerComponent('target-video-ctrl', {
       schema: {
         video: { type: 'selector' },
         holo: { type: 'selector' }
@@ -173,28 +276,21 @@
         const hint = document.getElementById('scan-hint');
         this.el.addEventListener('targetFound', () => {
           isTargetVisible = true;
-          needsLockPosition = true;
-          if (hint) hint.style.display = 'none';
+          needsSnap = true;
+          if (hint && !hint.textContent.includes('沒有內建')) hint.style.display = 'none';
           if (this.data.holo) this.data.holo.setAttribute('visible', true);
           if (isStarted && this.data.video) {
-            this.data.video.play().catch((err) => {
-              if (hint) {
-                hint.textContent = '影片播放失敗：' + err.message;
-                hint.style.display = 'block';
-              }
-            });
+            this.data.video.play().catch(() => {});
           }
         });
         this.el.addEventListener('targetLost', () => {
           isTargetVisible = false;
-          if (hint && isStarted) {
+          if (hint && isStarted && !hint.textContent.includes('沒有內建')) {
             hint.textContent = '請將鏡頭對準目標圖片';
             hint.style.display = 'block';
           }
           if (this.data.holo) this.data.holo.setAttribute('visible', false);
-          if (this.data.video) {
-            this.data.video.pause();
-          }
+          if (this.data.video) this.data.video.pause();
         });
       }
     });
@@ -207,7 +303,7 @@
       const sceneEl = document.querySelector('a-scene');
 
       sceneEl.addEventListener('arReady', () => {
-        if (isStarted && !isTargetVisible) {
+        if (isStarted && !isTargetVisible && scanHint.textContent === '相機啟動中...') {
           scanHint.textContent = '請將鏡頭對準目標圖片';
           scanHint.style.display = 'block';
         }
@@ -246,8 +342,8 @@
 
   <div id="start-overlay">
     <div style="font-size: 22px; font-weight: 600;">AR_香港文化體驗</div>
-    <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">對準目標圖片即可觀看投影</div>
-    <button id="start-btn">開始體驗</button>
+    <div style="font-size: 14px; opacity: 0.8; margin-top: 8px;">點擊後請允許相機權限並對準目標圖片</div>
+    <button id="start-btn">開始體驗 v6</button>
   </div>
 
   <div id="scan-hint">請將鏡頭對準目標圖片</div>
@@ -258,27 +354,46 @@
     vr-mode-ui="enabled: false"
     device-orientation-permission-ui="enabled: false"
   >
+    <a-light type="ambient" color="#ffffff" intensity="1.0"></a-light>
+    <a-light type="directional" color="#ffffff" intensity="0.9" position="1 2 2"></a-light>
+
     <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
 
-    <!-- 追蹤層：用來讀取真實距離、縮放與旋轉 -->
     <a-entity
       mindar-image-target="targetIndex: 0"
-      target-ctrl="video: #holoVid; holo: #holoRig"
+      target-video-ctrl="video: #holoVid; holo: #holoRig"
     >
-      <a-entity id="holoAnchor"></a-entity>
+      <a-entity id="holoAnchor" position="0 0 0.5"></a-entity>
     </a-entity>
 
-    <!-- 投影層：放在 <a-scene> 外層，偵測時自動鎖定在畫面正中央、只同步旋轉 -->
     <a-entity
       id="holoRig"
       visible="false"
-      center-locked-rotator="anchor: #holoAnchor; rotSmooth: 0.1; onlyY: false;"
+      floating-hologram-follower="anchor: #holoAnchor; posSmooth: 0.08; scaleSmooth: 0.08; deadZone: 0.015;"
     >
-      <a-entity direct-video-texture="video: #holoVid" scale="1 1 1"></a-entity>
+      <!-- 背景層：hologram.mp4 -->
+      <a-entity direct-video-texture="video: #holoVid" position="0 0 -0.15" scale="1 1 1"></a-entity>
 
-      <!-- 之後想換成 3D 模型 (.glb)，把上面註解掉並打開下面這行：
-      <a-gltf-model src="./model.glb" position="0 -0.3 0" scale="0.5 0.5 0.5"></a-gltf-model>
-      -->
+      <!-- 3D 客機：從左後方遠處(-0.95, 0.34, -0.45) 斜向飛往右前方攝錄機(0.95, 0.46, 0.28) -->
+      <a-entity
+        id="flyingPlane"
+        plane-fly-diagonal="startX: -0.95; endX: 0.95; startY: 0.34; endY: 0.46; startZ: -0.45; endZ: 0.28; duration: 6.0;"
+      >
+        <a-gltf-model src="./plane.glb" auto-fit="size: 0.34"></a-gltf-model>
+      </a-entity>
+
+      <!-- 3D 走路男人：縮小並退到安全距離，從前方(+0.24)往對面(-0.16)走 -->
+      <a-entity
+        id="walkingMan"
+        man-walk-away="startZ: 0.24; endZ: -0.16; y: -0.42; walkSpeed: 0.12; yawOffset: 180;"
+      >
+        <a-gltf-model
+          src="./man.glb"
+          scale="0.06 0.06 0.06"
+          auto-fit="size: 0.18"
+          auto-play-walk
+        ></a-gltf-model>
+      </a-entity>
     </a-entity>
   </a-scene>
 </body>
