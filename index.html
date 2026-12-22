@@ -8,9 +8,6 @@
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
 
-  <!-- 若改用「綠幕去背」，請取消下面這行註解 -->
-  <!-- <script src="https://unpkg.com/aframe-chromakey-material/dist/aframe-chromakey-material.min.js"></script> -->
-
   <style>
     html, body {
       margin: 0;
@@ -21,9 +18,20 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
 
-    /* 強制隱藏右下角 VR 按鈕 */
     .a-enter-vr, .a-enter-vr-button {
       display: none !important;
+    }
+
+    /* 關鍵：不可用 display:none，否則 Android Chrome 不會解碼影片幀！ */
+    #holoVid {
+      position: fixed;
+      width: 1px;
+      height: 1px;
+      bottom: 0;
+      right: 0;
+      opacity: 0.01;
+      pointer-events: none;
+      z-index: -1;
     }
 
     #start-overlay {
@@ -56,14 +64,15 @@
       bottom: 32px;
       left: 50%;
       transform: translateX(-50%);
-      background: rgba(0, 0, 0, 0.72);
+      background: rgba(0, 0, 0, 0.78);
       color: #fff;
       padding: 10px 20px;
       border-radius: 999px;
       font-size: 14px;
       z-index: 100;
       pointer-events: none;
-      white-space: nowrap;
+      max-width: 88vw;
+      text-align: center;
       display: none;
     }
   </style>
@@ -77,9 +86,9 @@
     AFRAME.registerComponent('floating-hologram-follower', {
       schema: {
         anchor: { type: 'selector' },
-        posSmooth: { type: 'number', default: 0.08 },   // 越小越穩（建議 0.04 ~ 0.15）
+        posSmooth: { type: 'number', default: 0.08 },
         scaleSmooth: { type: 'number', default: 0.08 },
-        deadZone: { type: 'number', default: 0.015 }    // 防抖微震死區
+        deadZone: { type: 'number', default: 0.015 }
       },
       init: function () {
         this.targetPos = new THREE.Vector3();
@@ -107,12 +116,48 @@
           this.el.object3D.scale.lerp(this.targetScale, this.data.scaleSmooth);
         }
 
-        // 在世界空間永遠直立正對手機鏡頭
         this.el.object3D.lookAt(this.camPos);
       }
     });
 
-    // 2. 控制顯示／隱藏與影片播放
+    // 2. 用 Three.js 直接綁定 VideoTexture（先用 NormalBlending 確認影片畫面正常！）
+    AFRAME.registerComponent('direct-video-texture', {
+      schema: {
+        video: { type: 'selector' }
+      },
+      init: function () {
+        const video = this.data.video;
+        if (!video) return;
+
+        this.texture = new THREE.VideoTexture(video);
+        this.texture.minFilter = THREE.LinearFilter;
+        this.texture.magFilter = THREE.LinearFilter;
+        this.texture.colorSpace = THREE.SRGBColorSpace;
+
+        const mat = new THREE.MeshBasicMaterial({
+          map: this.texture,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 1.0,
+          // 確認影片內容正常出現後，若影片是純黑背景，再把下面兩行註解打開變成發光全息：
+          // blending: THREE.AdditiveBlending,
+          // depthWrite: false,
+        });
+
+        this.el.setObject3D('mesh', new THREE.Mesh(
+          new THREE.PlaneGeometry(1, 1),
+          mat
+        ));
+      },
+      tick: function () {
+        const video = this.data.video;
+        if (this.texture && video && video.readyState >= video.HAVE_CURRENT_DATA) {
+          this.texture.needsUpdate = true;
+        }
+      }
+    });
+
+    // 3. 控制顯示／隱藏與影片播放
     AFRAME.registerComponent('target-video-ctrl', {
       schema: {
         video: { type: 'selector' },
@@ -126,7 +171,12 @@
           if (hint) hint.style.display = 'none';
           if (this.data.holo) this.data.holo.setAttribute('visible', true);
           if (isStarted && this.data.video) {
-            this.data.video.play().catch(() => {});
+            this.data.video.play().catch((err) => {
+              if (hint) {
+                hint.textContent = '影片播放失敗：' + err.message;
+                hint.style.display = 'block';
+              }
+            });
           }
         });
         this.el.addEventListener('targetLost', () => {
@@ -143,13 +193,18 @@
       }
     });
 
-    // 3. 點擊按鈕啟動 AR、解鎖影片播放，並監聽載入狀態
+    // 4. 點擊按鈕啟動並檢查影片檔錯誤
     window.addEventListener('DOMContentLoaded', () => {
       const startOverlay = document.getElementById('start-overlay');
       const startBtn = document.getElementById('start-btn');
       const scanHint = document.getElementById('scan-hint');
       const video = document.getElementById('holoVid');
       const sceneEl = document.querySelector('a-scene');
+
+      video.addEventListener('error', () => {
+        scanHint.textContent = '讀取 animation.mp4 失敗：請檢查檔名大小寫或 H.264 編碼';
+        scanHint.style.display = 'block';
+      });
 
       sceneEl.addEventListener('arReady', () => {
         if (isStarted && !isTargetVisible) {
@@ -169,8 +224,8 @@
         scanHint.textContent = '相機啟動中...';
         scanHint.style.display = 'block';
 
-        // 若影片有音效，把 muted 改為 false
         video.muted = true;
+        video.load();
         video.play().then(() => {
           if (!isTargetVisible) video.pause();
         }).catch(() => {});
@@ -179,17 +234,15 @@
   </script>
 </head>
 <body>
-  <!-- 影片直接放在 <body> 隱藏，避免放進 <a-assets> 卡在 Loading -->
   <video
     id="holoVid"
     src="./animation.mp4"
-    preload="metadata"
+    preload="auto"
     loop
     muted
     playsinline
     webkit-playsinline
     crossorigin="anonymous"
-    style="display: none;"
   ></video>
 
   <div id="start-overlay">
@@ -202,14 +255,13 @@
 
   <a-scene
     mindar-image="imageTargetSrc: ./targets.mind; filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 15;"
-    color-space="sRGB"
-    renderer="colorManagement: true; physicallyCorrectLights: true;"
+    renderer="colorManagement: true;"
     vr-mode-ui="enabled: false"
     device-orientation-permission-ui="enabled: false"
   >
     <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
 
-    <!-- 追蹤層：裡面只放隱形錨點，沿圖片法線（+Z 軸）抬高 0.5 -->
+    <!-- 追蹤層：隱形錨點往圖片法線抬高 0.5 -->
     <a-entity
       mindar-image-target="targetIndex: 0"
       target-video-ctrl="video: #holoVid; holo: #holoRig"
@@ -217,28 +269,14 @@
       <a-entity id="holoAnchor" position="0 0 0.5"></a-entity>
     </a-entity>
 
-    <!-- 全息投影層：獨立於追蹤層外，不吃旋轉抖動、永遠直立面向鏡頭 -->
+    <!-- 全息投影層：獨立於追蹤層外，防抖＋永遠直立面向鏡頭 -->
     <a-entity
       id="holoRig"
       visible="false"
       floating-hologram-follower="anchor: #holoAnchor; posSmooth: 0.08; scaleSmooth: 0.08; deadZone: 0.015;"
     >
-      <!-- 原生 blending: additive 徹底消除黑背景，width/height 請依影片比例調整 -->
-      <a-plane
-        width="1"
-        height="1"
-        position="0 0 0"
-        material="shader: flat; src: #holoVid; transparent: true; opacity: 0.95; blending: additive; depthWrite: false; side: double;"
-      ></a-plane>
-
-      <!-- 若改用「綠幕去背」，請把上面的 <a-plane> 換成下面這行（並取消 head 的 chromakey 註解）：
-      <a-plane
-        width="1"
-        height="1"
-        position="0 0 0"
-        material="shader: chromakey; src: #holoVid; color: 0.1 0.9 0.2;"
-      ></a-plane>
-      -->
+      <!-- 直接用 Three.js VideoTexture 渲染影片；想改大小可加上 scale="1 0.5625 1" -->
+      <a-entity direct-video-texture="video: #holoVid"></a-entity>
     </a-entity>
   </a-scene>
 </body>
