@@ -8,7 +8,7 @@
   <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
 
   <script>
-    // 1. 平滑 Billboard：永遠面向鏡頭，而且用 slerp 緩衝不會抖動
+    // 1. 安全平滑 Billboard：永遠面向鏡頭，加上防呆避免算出錯誤角度
     AFRAME.registerComponent('smooth-billboard', {
       init: function () {
         this._camPos = new THREE.Vector3();
@@ -24,19 +24,20 @@
         if (!scene || !scene.camera) return;
         const obj = this.el.object3D;
         const parent = obj.parent;
-        if (!parent) return;
+        if (!parent || !parent.visible) return;
 
+        parent.updateMatrixWorld(true);
         scene.camera.getWorldPosition(this._camPos);
         obj.getWorldPosition(this._worldPos);
 
-        // 讓平面正面 (+Z) 朝向鏡頭
+        if (this._camPos.distanceToSquared(this._worldPos) < 0.0001) return;
+
         this._lookMatrix.lookAt(this._camPos, this._worldPos, this._up);
         this._targetWorldQuat.setFromRotationMatrix(this._lookMatrix);
 
-        // 轉換到圖片錨點的座標系並平滑旋轉
         parent.getWorldQuaternion(this._parentQuat);
         this._targetLocalQuat.copy(this._parentQuat).invert().multiply(this._targetWorldQuat);
-        obj.quaternion.slerp(this._targetLocalQuat, 0.14);
+        obj.quaternion.slerp(this._targetLocalQuat, 0.16);
       }
     });
 
@@ -87,12 +88,9 @@
 
             void main() {
               vec4 tex = texture2D(uMap, vUv);
-
-              // 柔和的全息光帶由下往上慢慢掃過
               float sweep = smoothstep(0.94, 1.0, sin(vUv.y * 3.14159 - uTime * 1.4));
               vec3 color = tex.rgb + vec3(0.75, 0.95, 1.0) * sweep * uSheen;
 
-              // 淡化四邊，讓浮空畫面更自然
               float edgeX = smoothstep(0.0, 0.03, vUv.x) * smoothstep(1.0, 0.97, vUv.x);
               float edgeY = smoothstep(0.0, 0.03, vUv.y) * smoothstep(1.0, 0.97, vUv.y);
               float alpha = edgeX * edgeY * uOpacity;
@@ -116,18 +114,18 @@
       }
     });
 
-    // 3. 偵測到圖片自動播放、移開暫停
+    // 3. 偵測到圖片自動播放、移開暫停，並更新上方狀態文字
     AFRAME.registerComponent('target-video-control', {
       init: function () {
         const video = document.querySelector('#holo-video');
         const hint = document.querySelector('#hint');
         this.el.addEventListener('targetFound', () => {
           video.play().catch(() => {});
-          if (hint) hint.style.opacity = '0';
+          if (hint) hint.textContent = '✅ 已偵測到圖片！';
         });
         this.el.addEventListener('targetLost', () => {
           video.pause();
-          if (hint) hint.style.opacity = '1';
+          if (hint) hint.textContent = '📷 請將鏡頭對準 2D 圖片';
         });
       }
     });
@@ -140,14 +138,14 @@
       top: 20px;
       left: 50%;
       transform: translateX(-50%);
-      background: rgba(0, 0, 0, 0.55);
+      background: rgba(0, 0, 0, 0.65);
       color: #fff;
       padding: 8px 18px;
       border-radius: 999px;
       font-size: 14px;
-      z-index: 10;
-      transition: opacity 0.3s ease;
+      z-index: 20;
       pointer-events: none;
+      white-space: nowrap;
     }
     #sound-btn {
       position: fixed;
@@ -166,12 +164,12 @@
   </style>
 </head>
 <body>
-  <div id="hint">請將鏡頭對準 2D 圖片</div>
+  <div id="hint">⏳ AR 載入中…</div>
   <button id="sound-btn" type="button">🔇 開啟聲音</button>
 
-  <!-- 關鍵防抖參數：filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 10; -->
   <a-scene
-    mindar-image="imageTargetSrc: ./targets.mind; uiScanning: no; filterMinCF: 0.0001; filterBeta: 0.001; missTolerance: 10;"
+    id="ar-scene"
+    mindar-image="imageTargetSrc: ./targets.mind; uiScanning: yes; filterMinCF: 0.001; filterBeta: 1; missTolerance: 10;"
     vr-mode-ui="enabled: false"
     device-orientation-permission-ui="enabled: false">
 
@@ -184,7 +182,6 @@
     <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
 
     <a-entity mindar-image-target="targetIndex: 0" target-video-control>
-      <!-- 外層負責平滑面向鏡頭 + 懸浮高度 -->
       <a-entity position="0 0 0.42"
                 smooth-billboard
                 animation="property: position; from: 0 0 0.38; to: 0 0 0.48; dir: alternate; loop: true; dur: 2400; easing: easeInOutSine">
@@ -196,8 +193,18 @@
   </a-scene>
 
   <script>
+    const sceneEl = document.getElementById('ar-scene');
+    const hintEl = document.getElementById('hint');
     const soundBtn = document.getElementById('sound-btn');
     const holoVideo = document.getElementById('holo-video');
+
+    sceneEl.addEventListener('arReady', () => {
+      hintEl.textContent = '📷 請將鏡頭對準 2D 圖片';
+    });
+    sceneEl.addEventListener('arError', () => {
+      hintEl.textContent = '❌ 載入失敗（請檢查相機權限或 targets.mind）';
+    });
+
     soundBtn.addEventListener('click', () => {
       holoVideo.muted = !holoVideo.muted;
       if (!holoVideo.muted) {
